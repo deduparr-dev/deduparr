@@ -18,11 +18,7 @@ from app.core.config import settings
 from app.models import DeletionHistory, DuplicateFile, DuplicateSet
 from app.models.duplicate import DuplicateStatus, MediaType
 from app.services.arr.client import ArrClientError
-from app.services.arr.helpers import (
-    FOLLOW_KEPT_COPY_KEY,
-    follow_kept_copy_enabled,
-    kept_file_is_in_item,
-)
+from app.services.arr.helpers import follow_kept_copy_enabled, kept_file_is_in_item
 from app.services.media_server import (
     MediaServerType,
     get_media_server,
@@ -491,9 +487,9 @@ class DeletionPipeline:
             raise ValueError(
                 f"{arr_name} tracks {duplicate_file.file_path} in {item_path}, and "
                 f"the kept copy {kept_file.file_path} is in another folder. "
-                f"Following it is off ({FOLLOW_KEPT_COPY_KEY}), so nothing was "
-                f"deleted. Point {arr_name} at the kept copy's folder and rescan "
-                "it, or keep the file it tracks."
+                "'Let Radarr/Sonarr Follow the Kept Copy' is off in Settings, so "
+                f"nothing was deleted. Point {arr_name} at the kept copy's folder "
+                "and rescan it, or keep the file it tracks."
             )
 
     async def _stage_qbittorrent_removal(

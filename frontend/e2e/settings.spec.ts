@@ -1,5 +1,6 @@
 import { test, expect } from "@playwright/test";
 import {
+  deleteConfig,
   getConfig,
   gotoApp,
   markConfigured,
@@ -16,6 +17,12 @@ test.describe("settings", () => {
     await setConfig(request, "enable_deep_scan", "false");
     await setConfig(request, "prefer_arr_quality_profile", "false");
     await setConfig(request, "radarr_path_mappings", "");
+    await deleteConfig(request, "arr_follow_kept_copy");
+  });
+
+  // The deletion specs rely on following the kept copy, which is on while unset
+  test.afterEach(async ({ request }) => {
+    await deleteConfig(request, "arr_follow_kept_copy");
   });
 
   test("renders the configuration sections", async ({ page }) => {
@@ -65,6 +72,23 @@ test.describe("settings", () => {
         timeout: 10_000,
       })
       .toBe("true");
+  });
+
+  test("following the kept copy is on until switched off, and switching it off persists", async ({
+    page,
+    request,
+  }) => {
+    await gotoApp(page, "/settings");
+
+    const follow = page.locator("#arr-follow-kept-copy");
+    await expect(follow).toBeChecked();
+
+    await follow.uncheck();
+    await page.getByRole("button", { name: "Save Configuration" }).click();
+
+    await expect
+      .poll(async () => (await getConfig(request)).arr_follow_kept_copy, { timeout: 10_000 })
+      .toBe("false");
   });
 
   test("Radarr path mappings are saved, and can be cleared", async ({ page, request }) => {

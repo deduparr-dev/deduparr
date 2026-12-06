@@ -262,7 +262,7 @@ The setting applies when a duplicate set is created, or re-ranked because its fi
 
 When the file to delete is the one Radarr/Sonarr track and the copy to keep is in another folder, the deletion removes the tracked file through the *arr, then points the movie or series at the kept copy's folder and rescans it so the *arr adopts that copy. For a series the folder is the series folder under its root folder, never one of its seasons. If that folder cannot be imported (a file directly in a root folder, say), the *arr is left without a file.
 
-To make that a decision instead of a side effect, switch following off:
+To make that a decision instead of a side effect, switch following off: untick **Let Radarr/Sonarr Follow the Kept Copy** in Settings, under Scan Settings, or through the API:
 
 ```bash
 curl -X PUT http://localhost:8655/api/config/arr-follow-kept-copy \

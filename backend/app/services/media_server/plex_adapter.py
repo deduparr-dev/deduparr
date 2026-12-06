@@ -154,6 +154,9 @@ class PlexAdapter:
     async def refresh_item(self, item_id: str) -> bool:
         return (await self._plex()).refresh_item(item_id)
 
+    async def refresh_path(self, path: str) -> bool:
+        return (await self._plex()).refresh_path(path)
+
     async def refresh_library(self, library_name: str) -> bool:
         return (await self._plex()).refresh_library(library_name)
 

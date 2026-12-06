@@ -94,6 +94,9 @@ carries no version (`get_system_info_new()` reads `System/Info`), and Jellyfin
 routes and binds query parameters case-insensitively, which the SDK relies on.
 `authenticate()` does not raise on a rejected key: the server entry keeps its
 `Id` and has no `AccessToken`, while an unreachable server has no `Id` at all.
+The SDK has no call for `POST /Library/Media/Updated`, which reports a path as
+deleted, so the adapter sends it through the SDK's own `_post`; Jellyfin batches
+these and drops the file about a minute later.
 
 A duplicate on Jellyfin is an item with more than one `MediaSource`. Jellyfin
 reports no resolution label, so the scoring engine derives it from the height.
@@ -242,7 +245,12 @@ Each file goes through these stages, tracked in `DeletionHistory`:
    Sample/Subs/Proof/Extras folders once no other video shares the directory,
    then the folders left empty - up to the library folder the media server
    reports, never it, and none when the server cannot list its libraries
-4. `media_server_refreshed`: refresh the item on the server that reported it
+4. `media_server_refreshed`: refresh the item on the server that reported it.
+   Every other configured server is told the file's path is gone, as Plex and
+   Jellyfin over the same media both list it, as a duplicate or as an item of
+   its own: Plex scans that folder in the library holding it, and Jellyfin gets
+   `POST /Library/Media/Updated`. The path is the one the reporting server uses,
+   as the keep toggle between two sets assumes too
 
 Once every file of the set is done, and if any was deleted, the *arr rescans
 once for the set: `RescanMovie`/`RescanSeries` re-reads the item from disk,

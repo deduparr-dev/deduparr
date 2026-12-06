@@ -25,6 +25,7 @@ from app.services.arr.helpers import (
 from app.services.media_server import (
     MediaServerType,
     get_media_server,
+    get_media_servers,
     selected_libraries,
 )
 from app.services.media_server.file_probe import is_video_file
@@ -439,8 +440,10 @@ class DeletionPipeline:
             )
             await self.db.commit()
 
-            # Stage 4: Refresh the item on the media server that reported it
+            # Stage 4: Refresh the item on the media server that reported it, and
+            # tell every other server the file is gone
             await self._stage_media_server_refresh(history, duplicate_file)
+            await self._tell_other_servers(duplicate_file)
 
             # Store metadata in history
             history.arr_type = arr_type
@@ -944,9 +947,8 @@ class DeletionPipeline:
         Stage 4: ask the media server that reported this set to re-read the item.
 
         It runs right after the file is deleted, so the server notices it is
-        gone; the *arr rescans the set once every file is done. Only the owning
-        server is refreshed; another server configured over the same media sees
-        the change on its own next scan.
+        gone; the *arr rescans the set once every file is done. The other
+        servers are told by ``_tell_other_servers``.
         """
         duplicate_set = duplicate_file.duplicate_set
 
@@ -993,6 +995,25 @@ class DeletionPipeline:
             history.error = (
                 f"{history.error}; {error_msg}" if history.error else error_msg
             )
+
+    async def _tell_other_servers(self, duplicate_file: DuplicateFile) -> None:
+        """
+        Tell every other configured media server that the file is gone.
+
+        Plex and Jellyfin over the same media both list it, as a duplicate or as
+        an item of its own, and the owning server's refresh reaches only its own
+        item. They are told by the path the owning server reports. A server that
+        misses it catches up on its own next scan.
+        """
+        path = duplicate_file.file_path
+        owner = duplicate_file.duplicate_set.media_server
+        for server in await get_media_servers(self.db):
+            if server.type.value == owner:
+                continue
+            if self.dry_run:
+                logger.info(f"[DRY-RUN] Would tell {server.type.value} {path} is gone")
+            elif await server.refresh_path(path):
+                logger.info(f"Told {server.type.value} {path} is gone")
 
     async def _rollback_deletion(
         self,

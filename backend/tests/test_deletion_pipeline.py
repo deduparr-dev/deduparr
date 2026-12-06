@@ -17,7 +17,7 @@ from app.models import DuplicateSet, DuplicateFile, DeletionHistory
 from app.models.duplicate import MediaType, DuplicateStatus
 from app.models.config import Config
 from app.services.arr.client import ArrConnectionError
-from app.services.media_server import MediaServerError
+from app.services.media_server import MediaServerError, MediaServerType
 from tests.conftest import encrypt_test_password
 
 
@@ -1068,6 +1068,44 @@ async def test_delete_set_counts_a_deleted_file_when_the_refresh_fails(
     assert any("Plex refresh failed" in warning for warning in outcome.warnings)
     assert not drop.exists()
     assert dup_set.status == DuplicateStatus.PROCESSED
+
+
+@pytest.mark.asyncio
+async def test_delete_set_tells_every_other_server_the_file_is_gone(
+    test_db, create_duplicate_set, create_duplicate_file, tmp_path, monkeypatch
+):
+    """
+    Plex and Jellyfin over the same media both list the file. The owner re-reads
+    its item; the other is told the path, or it keeps listing a deleted file
+    until its own next scan.
+    """
+    plex, jellyfin = AsyncMock(), AsyncMock()
+    plex.type, jellyfin.type = MediaServerType.PLEX, MediaServerType.JELLYFIN
+    monkeypatch.setattr(
+        "app.services.deletion.pipeline.get_media_server",
+        AsyncMock(return_value=plex),
+    )
+    monkeypatch.setattr(
+        "app.services.deletion.pipeline.get_media_servers",
+        AsyncMock(return_value=[plex, jellyfin]),
+    )
+    keep, drop = tmp_path / "keep.mkv", tmp_path / "drop.mkv"
+    keep.write_bytes(b"k" * 30)
+    drop.write_bytes(b"d" * 10)
+
+    dup_set = await create_duplicate_set(media_server="plex")
+    await create_duplicate_file(
+        dup_set.id, file_path=str(keep), file_size=30, keep=True
+    )
+    await create_duplicate_file(dup_set.id, file_path=str(drop), file_size=10)
+
+    dup_set = await _with_files(test_db, dup_set.id)
+    outcome = await DeletionPipeline(test_db, dry_run=False).delete_set(dup_set)
+
+    assert (outcome.files_deleted, outcome.errors) == (1, [])
+    plex.refresh_item.assert_awaited_once_with(dup_set.item_id)
+    jellyfin.refresh_path.assert_awaited_once_with(str(drop))
+    plex.refresh_path.assert_not_awaited()
 
 
 @pytest.mark.asyncio

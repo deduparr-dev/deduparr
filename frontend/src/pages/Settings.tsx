@@ -99,6 +99,8 @@ function GeneralSettings({
   setDeepScanEnabled,
   preferArrQualityProfile,
   setPreferArrQualityProfile,
+  arrFollowKeptCopy,
+  setArrFollowKeptCopy,
   emailNotificationsEnabled,
   setEmailNotificationsEnabled,
   smtpHost,
@@ -129,6 +131,8 @@ function GeneralSettings({
   setDeepScanEnabled: (value: boolean) => void;
   preferArrQualityProfile: boolean;
   setPreferArrQualityProfile: (value: boolean) => void;
+  arrFollowKeptCopy: boolean;
+  setArrFollowKeptCopy: (value: boolean) => void;
   emailNotificationsEnabled: boolean;
   setEmailNotificationsEnabled: (value: boolean) => void;
   smtpHost: string;
@@ -223,6 +227,36 @@ function GeneralSettings({
                 If any file in a duplicate set cannot be evaluated by Radarr/Sonarr, the whole set
                 uses Deduparr&apos;s score. Applies to duplicate sets created or updated by the next
                 scans.
+              </p>
+            </div>
+          </div>
+        </div>
+
+        <div className="flex items-start space-x-3 p-4 rounded-lg border border-border bg-card">
+          <input
+            type="checkbox"
+            id="arr-follow-kept-copy"
+            checked={arrFollowKeptCopy}
+            onChange={(e) => setArrFollowKeptCopy(e.target.checked)}
+            className="mt-1 h-4 w-4 rounded border-gray-300 text-primary focus:ring-primary"
+          />
+          <div className="flex-1">
+            <label
+              htmlFor="arr-follow-kept-copy"
+              className="font-medium text-foreground cursor-pointer"
+            >
+              Let Radarr/Sonarr Follow the Kept Copy
+            </label>
+            <p className="text-sm text-muted-foreground mt-1">
+              When the file Radarr/Sonarr track is deleted and the copy to keep is in another
+              folder, point the movie or series at that folder, a series at its own folder under its
+              root folder. Off, such a deletion is refused and its set stays pending.
+            </p>
+            <div className="flex items-start gap-2 mt-3">
+              <AlertCircle className="h-4 w-4 text-muted-foreground mt-0.5 flex-shrink-0" />
+              <p className="text-sm text-muted-foreground">
+                A kept copy in a download folder moves Radarr/Sonarr into the folder your download
+                client seeds from.
               </p>
             </div>
           </div>
@@ -812,6 +846,9 @@ function SettingsContent({
   const [preferArrQualityProfile, setPreferArrQualityProfile] = useState(
     initialConfig.prefer_arr_quality_profile === "true"
   );
+  const [arrFollowKeptCopy, setArrFollowKeptCopy] = useState(
+    initialConfig.arr_follow_kept_copy !== "false"
+  );
   const [emailNotificationsEnabled, setEmailNotificationsEnabled] = useState(
     initialConfig.email_notifications_enabled === "true"
   );
@@ -858,6 +895,7 @@ function SettingsContent({
         // Save deep scan setting first
         await configAPI.updateDeepScanSetting(deepScanEnabled);
         await configAPI.updateArrQualityProfileSetting(preferArrQualityProfile);
+        await configAPI.updateArrFollowKeptCopySetting(arrFollowKeptCopy);
 
         // Build config object, only including non-empty values
         // Library selections are made on the Scan page, and the Plex token
@@ -944,6 +982,7 @@ function SettingsContent({
     // Reset all state to initial values
     setDeepScanEnabled(initialConfig.enable_deep_scan === "true");
     setPreferArrQualityProfile(initialConfig.prefer_arr_quality_profile === "true");
+    setArrFollowKeptCopy(initialConfig.arr_follow_kept_copy !== "false");
     setJellyfinUrl(initialConfig.jellyfin_url || "");
     setJellyfinApiKey("");
     setEmailNotificationsEnabled(initialConfig.email_notifications_enabled === "true");
@@ -1016,6 +1055,8 @@ function SettingsContent({
               setDeepScanEnabled={setDeepScanEnabled}
               preferArrQualityProfile={preferArrQualityProfile}
               setPreferArrQualityProfile={setPreferArrQualityProfile}
+              arrFollowKeptCopy={arrFollowKeptCopy}
+              setArrFollowKeptCopy={setArrFollowKeptCopy}
               emailNotificationsEnabled={emailNotificationsEnabled}
               setEmailNotificationsEnabled={setEmailNotificationsEnabled}
               smtpHost={smtpHost}

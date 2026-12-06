@@ -92,6 +92,10 @@ class MediaServer(Protocol):
         """Re-read one item, so a deletion is reflected without a full scan."""
         ...
 
+    async def refresh_path(self, path: str) -> bool:
+        """Notice that the file at path is gone, for a file another server reported."""
+        ...
+
     async def refresh_library(self, library_name: str) -> bool:
         """Re-scan a whole library, used when a targeted refresh is not enough."""
         ...

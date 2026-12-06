@@ -306,6 +306,11 @@ const server = http.createServer((req, res) => {
     return json(res, 204, {});
   }
 
+  // A file deleted through another server's set, reported by its path
+  if (route === "/library/media/updated" && req.method === "POST") {
+    return json(res, 204, {});
+  }
+
   return json(res, 404, { Message: `No fake route for ${route}` });
 });
 

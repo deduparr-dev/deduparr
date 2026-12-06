@@ -8,7 +8,8 @@ from unittest.mock import AsyncMock, patch
 from sqlalchemy import func, select
 from sqlalchemy.orm import selectinload
 
-from app.api.routes.scan import get_configured_media_servers
+from app.api.routes.scan import DELETION_RUNNING, get_configured_media_servers
+from app.services.deletion.pipeline import deletion_lock
 from app.services.media_server import (
     DuplicateGroup,
     MediaServerType,
@@ -687,6 +688,36 @@ async def test_delete_duplicate_set_not_found(client, test_db):
 
     assert response.status_code == 404
     assert "not found" in response.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "url", ["/api/scan/duplicates/{set_id}/delete", "/api/scan/duplicates/delete-all"]
+)
+async def test_a_deletion_is_refused_while_another_runs(
+    client, test_db, create_duplicate_set, create_duplicate_file, tmp_path, url
+):
+    """
+    Two deletions at once both work through the same set and record its files
+    twice, so a set's own deletion and Delete All are each refused while one runs.
+    """
+    drop, keep = tmp_path / "busy.720p.mkv", tmp_path / "busy.1080p.mkv"
+    drop.write_bytes(b"d" * 3)
+    keep.write_bytes(b"k" * 8)
+    dup_set = await create_duplicate_set(title="Busy", media_server="disk")
+    await create_duplicate_file(dup_set.id, file_path=str(drop), file_size=3)
+    await create_duplicate_file(dup_set.id, file_path=str(keep), file_size=8, keep=True)
+
+    async with deletion_lock:
+        response = await client.post(
+            url.format(set_id=dup_set.id), json={"dry_run": False}
+        )
+
+    assert response.status_code == 409
+    assert response.json()["detail"] == DELETION_RUNNING
+    assert drop.exists()
+    await test_db.refresh(dup_set)
+    assert dup_set.status == DuplicateStatus.PENDING
 
 
 @pytest.mark.asyncio

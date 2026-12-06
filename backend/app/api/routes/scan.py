@@ -5,6 +5,7 @@ Scan routes for triggering and managing duplicate detection
 import json
 import logging
 import os
+from contextlib import asynccontextmanager
 from typing import Dict, List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
@@ -17,7 +18,7 @@ from app.api.deps import get_db
 from app.models import DuplicateFile, DuplicateSet, ScoringRule
 from app.services.stats_service import pending_unwanted_files
 from app.models.duplicate import DuplicateStatus, MediaType, encode_inode
-from app.services.deletion.pipeline import DeletionPipeline
+from app.services.deletion.pipeline import DeletionPipeline, deletion_lock
 from app.services.deletion.scheduled import ScheduledDeletionService
 from app.services.scan.disk_scan import (
     DiskScanConfig,
@@ -292,6 +293,18 @@ def _with_notes(message: str, notes: List[str], dry_run: bool) -> str:
     return message
 
 
+DELETION_RUNNING = "A deletion is already running"
+
+
+@asynccontextmanager
+async def _one_deletion_at_a_time():
+    """Hold the deletion lock, or refuse at once while another deletion has it."""
+    if deletion_lock.locked():
+        raise HTTPException(status_code=409, detail=DELETION_RUNNING)
+    async with deletion_lock:
+        yield
+
+
 @router.post("/duplicates/delete-all", response_model=DeleteAllResponse)
 async def delete_all_duplicate_sets(
     delete_request: DeleteRequest,
@@ -302,15 +315,17 @@ async def delete_all_duplicate_sets(
 
     Which file survives is whatever the scan already marked as keep, so the
     criteria are the scoring rules and the optional *arr quality profile
-    preference. Runs the same pipeline as the scheduled deletion.
+    preference. Runs the same pipeline as the scheduled deletion, and is
+    refused with a 409 while another deletion runs.
 
     Args:
         delete_request: Contains dry_run flag (default True for safety)
     """
-    summary = await ScheduledDeletionService(db).run_scheduled_deletion(
-        dry_run=delete_request.dry_run,
-        send_email=False,
-    )
+    async with _one_deletion_at_a_time():
+        summary = await ScheduledDeletionService(db).run_scheduled_deletion(
+            dry_run=delete_request.dry_run,
+            send_email=False,
+        )
 
     verb = "Would delete" if summary["dry_run"] else "Deleted"
     message = (
@@ -337,6 +352,8 @@ async def delete_duplicate_set(
     """
     Delete duplicate files from a set, keeping only the highest-scored file
 
+    Refused with a 409 while another deletion runs.
+
     Args:
         set_id: ID of the duplicate set
         delete_request: Contains dry_run flag (default True for safety)
@@ -344,31 +361,34 @@ async def delete_duplicate_set(
     Returns:
         DeleteResponse with deletion results
     """
-    result = await db.execute(
-        select(DuplicateSet)
-        .options(selectinload(DuplicateSet.files))
-        .where(DuplicateSet.id == set_id)
-    )
-    duplicate_set = result.scalar_one_or_none()
-
-    if not duplicate_set:
-        raise HTTPException(status_code=404, detail=f"Duplicate set {set_id} not found")
-
-    if duplicate_set.status == DuplicateStatus.PROCESSED:
-        raise HTTPException(
-            status_code=400, detail="This duplicate set has already been processed"
+    async with _one_deletion_at_a_time():
+        result = await db.execute(
+            select(DuplicateSet)
+            .options(selectinload(DuplicateSet.files))
+            .where(DuplicateSet.id == set_id)
         )
+        duplicate_set = result.scalar_one_or_none()
 
-    if all(f.keep for f in duplicate_set.files):
-        raise HTTPException(
-            status_code=400, detail="No files marked for deletion in this set"
+        if not duplicate_set:
+            raise HTTPException(
+                status_code=404, detail=f"Duplicate set {set_id} not found"
+            )
+
+        if duplicate_set.status == DuplicateStatus.PROCESSED:
+            raise HTTPException(
+                status_code=400, detail="This duplicate set has already been processed"
+            )
+
+        if all(f.keep for f in duplicate_set.files):
+            raise HTTPException(
+                status_code=400, detail="No files marked for deletion in this set"
+            )
+
+        outcome = await DeletionPipeline(db, dry_run=delete_request.dry_run).delete_set(
+            duplicate_set
         )
-
-    outcome = await DeletionPipeline(db, dry_run=delete_request.dry_run).delete_set(
-        duplicate_set
-    )
-    if not delete_request.dry_run:
-        await db.commit()
+        if not delete_request.dry_run:
+            await db.commit()
 
     message = (
         f"{'[DRY-RUN] Would delete' if delete_request.dry_run else 'Deleted'} "

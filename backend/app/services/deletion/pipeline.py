@@ -2,6 +2,7 @@
 Deletion pipeline for orchestrating multi-stage file deletion
 """
 
+import asyncio
 import logging
 import os
 import shutil
@@ -33,6 +34,11 @@ from app.services.arr.radarr_service import RadarrService
 from app.services.arr.sonarr_service import SonarrService
 
 logger = logging.getLogger(__name__)
+
+# One deletion at a time, whether a set's own, Delete All or the scheduled one.
+# Two running together both work through the same set: each deletes its files
+# and records them, so the history and the Dashboard count every file twice.
+deletion_lock = asyncio.Lock()
 
 # Folders a release ships beside its video. They go with it once no other
 # video shares the directory.

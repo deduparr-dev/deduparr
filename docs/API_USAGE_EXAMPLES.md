@@ -214,6 +214,8 @@ curl -X POST "http://localhost:8655/api/scan/duplicates/1/delete" \
 }
 ```
 
+One deletion runs at a time. A set's deletion or Delete All requested while another runs, from any tab, is answered `409` with `{"detail": "A deletion is already running"}` and deletes nothing. The scheduled deletion waits for it instead.
+
 ## How File Selection Works
 
 The scoring engine automatically selects the best quality file to keep based on:

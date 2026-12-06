@@ -210,6 +210,11 @@ All models use timezone-aware UTC timestamps via `datetime.now(timezone.utc)`. E
 
 ### Multi-Stage Deletion Pipeline
 
+One deletion runs at a time, behind `deletion_lock`: a set's deletion or Delete
+All requested while another runs gets a 409, and the scheduled deletion waits.
+Two running together would both work through the same set, deleting and
+recording each of its files twice.
+
 `DeletionPipeline` (`services/deletion/pipeline.py`) works through a set like
 this:
 

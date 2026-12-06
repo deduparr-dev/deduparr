@@ -135,9 +135,14 @@ class ScanScheduler:
 
     async def _run_scheduled_deletion(self):
         """Execute scheduled deletion of approved duplicates"""
-        logger.info("Starting scheduled deletion")
+        from app.services.deletion.pipeline import deletion_lock
 
-        async with AsyncSessionLocal() as db:
+        logger.info("Starting scheduled deletion")
+        if deletion_lock.locked():
+            logger.info("A deletion is running - the scheduled one waits for it")
+
+        # It waits instead of being refused, as nobody is there to start it again
+        async with deletion_lock, AsyncSessionLocal() as db:
             try:
                 from app.services.deletion.scheduled import ScheduledDeletionService
 

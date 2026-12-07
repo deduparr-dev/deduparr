@@ -2,6 +2,7 @@
 Tests for the scheduler service
 """
 
+import asyncio
 import pytest
 from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -9,6 +10,7 @@ from zoneinfo import ZoneInfo
 
 from app.core.config import settings
 from app.main import app, lifespan
+from app.services.deletion.pipeline import deletion_lock
 from app.services.scan.runner import ScanTotals
 from app.services.scheduler import (
     ScanScheduler,
@@ -122,6 +124,31 @@ async def test_run_scheduled_deletion(
     mock_service_instance.run_scheduled_deletion.assert_called_once_with(
         dry_run=False, send_email=True
     )
+
+
+@pytest.mark.asyncio
+@patch("app.services.deletion.scheduled.ScheduledDeletionService")
+@patch("app.services.scheduler.AsyncSessionLocal")
+async def test_scheduled_deletion_waits_for_a_running_deletion(
+    mock_session_local, mock_deletion_service, test_db
+):
+    """
+    A deletion the user started holds the lock; the scheduled one waits for it
+    rather than running beside it, or being refused with nobody to start it again.
+    """
+    mock_session_local.return_value.__aenter__.return_value = test_db
+    mock_session_local.return_value.__aexit__.return_value = AsyncMock()
+    mock_deletion_service.return_value = AsyncMock()
+    run = mock_deletion_service.return_value.run_scheduled_deletion
+    run.return_value = {"sets_processed": 0, "files_deleted": 0, "errors": []}
+
+    async with deletion_lock:
+        scheduled = asyncio.create_task(ScanScheduler()._run_scheduled_deletion())
+        await asyncio.sleep(0.1)
+        run.assert_not_called()
+
+    await asyncio.wait_for(scheduled, timeout=5)
+    run.assert_called_once_with(dry_run=False, send_email=True)
 
 
 @pytest.mark.asyncio

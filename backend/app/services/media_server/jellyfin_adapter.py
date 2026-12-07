@@ -109,6 +109,21 @@ class JellyfinAdapter(BaseExternalService):
             logger.error(f"Failed to refresh Jellyfin item {item_id}: {e}")
             return False
 
+    async def refresh_path(self, path: str) -> bool:
+        """Report the file as deleted; Jellyfin drops it once its batching delay passes."""
+        try:
+            api = await self._connect()
+            # The SDK has no call for this endpoint, so it goes through its own POST
+            await asyncio.to_thread(
+                api._post,
+                "Library/Media/Updated",
+                json={"Updates": [{"Path": path, "UpdateType": "Deleted"}]},
+            )
+            return True
+        except Exception as e:
+            logger.error(f"Failed to tell Jellyfin {path} is gone: {e}")
+            return False
+
     async def refresh_library(self, library_name: str) -> bool:
         """Jellyfin only exposes a server-wide scan, so library_name is unused."""
         try:

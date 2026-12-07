@@ -2,6 +2,7 @@
 Deletion pipeline for orchestrating multi-stage file deletion
 """
 
+import asyncio
 import logging
 import os
 import shutil
@@ -17,9 +18,11 @@ from app.core.config import settings
 from app.models import DeletionHistory, DuplicateFile, DuplicateSet
 from app.models.duplicate import DuplicateStatus, MediaType
 from app.services.arr.client import ArrClientError
+from app.services.arr.helpers import follow_kept_copy_enabled, kept_file_is_in_item
 from app.services.media_server import (
     MediaServerType,
     get_media_server,
+    get_media_servers,
     selected_libraries,
 )
 from app.services.media_server.file_probe import is_video_file
@@ -28,6 +31,11 @@ from app.services.arr.radarr_service import RadarrService
 from app.services.arr.sonarr_service import SonarrService
 
 logger = logging.getLogger(__name__)
+
+# One deletion at a time, whether a set's own, Delete All or the scheduled one.
+# Two running together both work through the same set: each deletes its files
+# and records them, so the history and the Dashboard count every file twice.
+deletion_lock = asyncio.Lock()
 
 # Folders a release ships beside its video. They go with it once no other
 # video shares the directory.
@@ -409,14 +417,7 @@ class DeletionPipeline:
         arr_type = None
         item_hash = None
         arr_media_id = None
-        kept_file = next(
-            (
-                file
-                for file in duplicate_file.duplicate_set.files
-                if file.keep and file.id != duplicate_file.id
-            ),
-            None,
-        )
+        kept_file = self._kept_file(duplicate_file)
         # Resolved before any stage removes the file, so later stages still
         # know where it lived.
         located_path = self._locate_file(file_path, duplicate_file.file_size)
@@ -441,8 +442,10 @@ class DeletionPipeline:
             )
             await self.db.commit()
 
-            # Stage 4: Refresh the item on the media server that reported it
+            # Stage 4: Refresh the item on the media server that reported it, and
+            # tell every other server the file is gone
             await self._stage_media_server_refresh(history, duplicate_file)
+            await self._tell_other_servers(duplicate_file)
 
             # Store metadata in history
             history.arr_type = arr_type
@@ -454,6 +457,40 @@ class DeletionPipeline:
             logger.error(f"Deletion stage failed, attempting rollback: {e}")
             await self._rollback_deletion(history, item_hash, arr_type, file_path)
             raise
+
+    @staticmethod
+    def _kept_file(duplicate_file: DuplicateFile) -> Optional[DuplicateFile]:
+        """The file kept in the set of the one being deleted, if there is one"""
+        return next(
+            (
+                file
+                for file in duplicate_file.duplicate_set.files
+                if file.keep and file.id != duplicate_file.id
+            ),
+            None,
+        )
+
+    def _check_kept_copy_is_in_item(
+        self, duplicate_file: DuplicateFile, item_path: str, arr_name: str
+    ) -> None:
+        """
+        Refuse to delete what the *arr tracks when the kept copy is elsewhere.
+
+        Only with the setting that lets the *arr follow a kept copy switched
+        off. Following means deleting the tracked file and then pointing the
+        item at the kept copy's folder, which leaves the item without a file
+        when that folder cannot be imported, and moves a series away from its
+        other seasons. Nothing has been removed yet when this raises.
+        """
+        kept_file = self._kept_file(duplicate_file)
+        if kept_file and not kept_file_is_in_item(item_path, kept_file.file_path):
+            raise ValueError(
+                f"{arr_name} tracks {duplicate_file.file_path} in {item_path}, and "
+                f"the kept copy {kept_file.file_path} is in another folder. "
+                "'Let Radarr/Sonarr Follow the Kept Copy' is off in Settings, so "
+                f"nothing was deleted. Point {arr_name} at the kept copy's folder "
+                "and rescan it, or keep the file it tracks."
+            )
 
     async def _stage_qbittorrent_removal(
         self,
@@ -580,6 +617,10 @@ class DeletionPipeline:
                 movie = await self.radarr_service.find_movie_by_file_path(file_path)
                 if movie and "movieFile" in movie:
                     movie_id = movie["id"]
+                    if not await follow_kept_copy_enabled(self.db):
+                        self._check_kept_copy_is_in_item(
+                            duplicate_file, movie.get("path", ""), "Radarr"
+                        )
 
                     logger.info(
                         f"Found movie '{movie.get('title')}' (ID: {movie_id}) in Radarr. "
@@ -616,6 +657,12 @@ class DeletionPipeline:
                 episode = await self.sonarr_service.find_episode_by_file_path(file_path)
                 if episode and "episodeFile" in episode:
                     series_id = episode["seriesId"]
+                    if not await follow_kept_copy_enabled(self.db):
+                        self._check_kept_copy_is_in_item(
+                            duplicate_file,
+                            await self.sonarr_service.get_series_path(series_id),
+                            "Sonarr",
+                        )
 
                     logger.info(
                         f"Found {file_path} in Sonarr (series {series_id}). "
@@ -902,9 +949,8 @@ class DeletionPipeline:
         Stage 4: ask the media server that reported this set to re-read the item.
 
         It runs right after the file is deleted, so the server notices it is
-        gone; the *arr rescans the set once every file is done. Only the owning
-        server is refreshed; another server configured over the same media sees
-        the change on its own next scan.
+        gone; the *arr rescans the set once every file is done. The other
+        servers are told by ``_tell_other_servers``.
         """
         duplicate_set = duplicate_file.duplicate_set
 
@@ -951,6 +997,25 @@ class DeletionPipeline:
             history.error = (
                 f"{history.error}; {error_msg}" if history.error else error_msg
             )
+
+    async def _tell_other_servers(self, duplicate_file: DuplicateFile) -> None:
+        """
+        Tell every other configured media server that the file is gone.
+
+        Plex and Jellyfin over the same media both list it, as a duplicate or as
+        an item of its own, and the owning server's refresh reaches only its own
+        item. They are told by the path the owning server reports. A server that
+        misses it catches up on its own next scan.
+        """
+        path = duplicate_file.file_path
+        owner = duplicate_file.duplicate_set.media_server
+        for server in await get_media_servers(self.db):
+            if server.type.value == owner:
+                continue
+            if self.dry_run:
+                logger.info(f"[DRY-RUN] Would tell {server.type.value} {path} is gone")
+            elif await server.refresh_path(path):
+                logger.info(f"Told {server.type.value} {path} is gone")
 
     async def _rollback_deletion(
         self,

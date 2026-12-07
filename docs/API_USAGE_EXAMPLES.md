@@ -214,6 +214,8 @@ curl -X POST "http://localhost:8655/api/scan/duplicates/1/delete" \
 }
 ```
 
+One deletion runs at a time. A set's deletion or Delete All requested while another runs, from any tab, is answered `409` with `{"detail": "A deletion is already running"}` and deletes nothing. The scheduled deletion waits for it instead.
+
 ## How File Selection Works
 
 The scoring engine automatically selects the best quality file to keep based on:
@@ -255,6 +257,20 @@ If any file in a duplicate set cannot be evaluated (no matching movie/series, *a
 The setting applies when a duplicate set is created, or re-ranked because its files changed. Existing pending sets and keep choices made by hand are left as they are.
 
 > **Paths:** Deduparr matches files by the path the media server reports, so Radarr/Sonarr have to see your media under the same paths, or have [path mappings](../DEPLOYMENT.md#when-the-media-server-and-radarrsonarr-see-different-paths), as for deletion.
+
+### Let the *arr follow the kept copy (optional)
+
+When the file to delete is the one Radarr/Sonarr track and the copy to keep is in another folder, the deletion removes the tracked file through the *arr, then points the movie or series at the kept copy's folder and rescans it so the *arr adopts that copy. For a series the folder is the series folder under its root folder, never one of its seasons. If that folder cannot be imported (a file directly in a root folder, say), the *arr is left without a file.
+
+To make that a decision instead of a side effect, switch following off: untick **Let Radarr/Sonarr Follow the Kept Copy** in Settings, under Scan Settings, or through the API:
+
+```bash
+curl -X PUT http://localhost:8655/api/config/arr-follow-kept-copy \
+  -H "Content-Type: application/json" \
+  -d '{"enabled": false}'
+```
+
+A file the *arr tracks is then never deleted while the kept copy is outside the folder the *arr keeps the item in. It is reported with the reason before anything is removed, and its set stays pending, which also stops scheduled deletion from taking that step on its own. Point the *arr at the folder you want and rescan it, or keep the tracked file, and the set deletes normally. Following is on unless switched off, as before.
 
 ## Deletion Pipeline Stages
 

@@ -576,3 +576,30 @@ class PlexService:
         except Exception as e:
             logger.error(f"Failed to refresh Plex item {item_id}: {str(e)}")
             return False
+
+    def refresh_path(self, path: str) -> bool:
+        """
+        Make Plex notice the file at path is gone, by scanning its folder in the
+        library that holds it. For a file another server reported, so Plex has
+        no item for it at hand.
+
+        Returns:
+            True if a library holds the folder and its scan started
+        """
+        folder = os.path.dirname(path)
+        try:
+            for section in self._get_server().library.sections():
+                if any(
+                    os.path.commonpath([location, folder]) == os.path.normpath(location)
+                    for location in section.locations
+                ):
+                    section.update(path=folder)
+                    logger.info(
+                        f"Triggered a scan of {folder} in Plex '{section.title}'"
+                    )
+                    return True
+            logger.info(f"No Plex library holds {folder}")
+            return False
+        except Exception as e:
+            logger.error(f"Failed to scan {folder} in Plex: {e}")
+            return False

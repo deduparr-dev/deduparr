@@ -3,6 +3,7 @@ Plex service for interacting with Plex Media Server
 Uses OAuth PIN authentication via plex.tv with token encryption
 """
 
+import asyncio
 import logging
 import os
 import time
@@ -118,7 +119,8 @@ class PlexAuthService:
                 "X-Plex-Device-Name": "Deduparr Web",
             }
 
-            response = requests.post(
+            response = await asyncio.to_thread(
+                requests.post,
                 "https://plex.tv/api/v2/pins",
                 headers=headers,
                 json={"strong": True},
@@ -190,7 +192,8 @@ class PlexAuthService:
                 "X-Plex-Client-Identifier": cached_pin["client_id"],
             }
 
-            response = requests.get(
+            response = await asyncio.to_thread(
+                requests.get,
                 f"https://plex.tv/api/v2/pins/{pin_id}",
                 headers=headers,
                 timeout=10,
@@ -257,10 +260,12 @@ class PlexAuthService:
                 logger.info(f"Using token as-is, decryption failed: {type(e).__name__}")
                 token_to_use = auth_token
 
-            account = MyPlexAccount(token=token_to_use)
+            resources = await asyncio.to_thread(
+                lambda: MyPlexAccount(token=token_to_use).resources()
+            )
             servers = []
 
-            for resource in account.resources():
+            for resource in resources:
                 if resource.product == "Plex Media Server":
                     servers.append(
                         {

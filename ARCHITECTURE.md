@@ -283,7 +283,10 @@ dashboard counts deletions the same way (`DeletionHistory.is_complete`).
 ### Plex API (`plexapi`)
 
 - OAuth PIN through plex.tv's `/api/v2/pins` (with `requests`), then `MyPlexAccount`
-- Server connection via `account.resource(name).connect()`
+- Server connection via `account.resource(name).connect()`, which can take half a minute
+  through the relay. A deletion pass keeps one adapter, and so one connection, per server
+- `plexapi` and `requests` are synchronous, so every call goes through `asyncio.to_thread`:
+  on the event loop, a slow Plex stops the API, `/health` included
 - Logging out revokes the token with `account.signout()`. Only that sign-in ends:
   the account's other tokens keep working
 - Media objects: `Movie`, `Show`, `Episode` with nested `.media[0].parts[0]`

@@ -20,6 +20,7 @@ from app.models.duplicate import DuplicateStatus, MediaType
 from app.services.arr.client import ArrClientError
 from app.services.arr.helpers import follow_kept_copy_enabled, kept_file_is_in_item
 from app.services.media_server import (
+    MediaServer,
     MediaServerType,
     get_media_server,
     get_media_servers,
@@ -73,6 +74,16 @@ class DeletionPipeline:
         self.sonarr_service = SonarrService(db)
         # Library folders per media server, as the server reports them
         self._library_roots: dict[str, list[str]] = {}
+        # One adapter per media server for the whole run, holding its connection:
+        # reaching Plex through plex.tv can take half a minute
+        self._media_servers: dict[MediaServerType, MediaServer] = {}
+
+    async def _media_server(self, server_type: MediaServerType) -> MediaServer:
+        if server_type not in self._media_servers:
+            self._media_servers[server_type] = await get_media_server(
+                self.db, server_type
+            )
+        return self._media_servers[server_type]
 
     async def _library_root(
         self, duplicate_file: DuplicateFile, located_path: Optional[str]
@@ -92,7 +103,7 @@ class DeletionPipeline:
         if server_name not in self._library_roots:
             self._library_roots[server_name] = []
             try:
-                server = await get_media_server(self.db, MediaServerType(server_name))
+                server = await self._media_server(MediaServerType(server_name))
                 self._library_roots[server_name] = [
                     path
                     for library in await server.get_libraries()
@@ -974,7 +985,7 @@ class DeletionPipeline:
             return
 
         try:
-            server = await get_media_server(self.db, server_type)
+            server = await self._media_server(server_type)
 
             if await server.refresh_item(duplicate_set.item_id):
                 history.media_server_refreshed = True
@@ -1009,9 +1020,10 @@ class DeletionPipeline:
         """
         path = duplicate_file.file_path
         owner = duplicate_file.duplicate_set.media_server
-        for server in await get_media_servers(self.db):
-            if server.type.value == owner:
+        for configured in await get_media_servers(self.db):
+            if configured.type.value == owner:
                 continue
+            server = self._media_servers.setdefault(configured.type, configured)
             if self.dry_run:
                 logger.info(f"[DRY-RUN] Would tell {server.type.value} {path} is gone")
             elif await server.refresh_path(path):

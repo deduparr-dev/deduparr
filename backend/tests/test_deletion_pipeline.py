@@ -1071,6 +1071,32 @@ async def test_delete_set_counts_a_deleted_file_when_the_refresh_fails(
 
 
 @pytest.mark.asyncio
+async def test_a_service_not_configured_is_a_note_not_an_error(
+    test_db, create_duplicate_set, create_duplicate_file, tmp_path
+):
+    """
+    Radarr, Sonarr and qBittorrent are optional. Skipping one left an error on
+    the history, and the Dashboard showed every such deletion as Partial.
+    """
+    keep, drop = tmp_path / "keep.mkv", tmp_path / "drop.mkv"
+    keep.write_bytes(b"k" * 30)
+    drop.write_bytes(b"d" * 10)
+    dup_set = await create_duplicate_set(media_server="disk")
+    await create_duplicate_file(
+        dup_set.id, file_path=str(keep), file_size=30, keep=True
+    )
+    await create_duplicate_file(dup_set.id, file_path=str(drop), file_size=10)
+
+    dup_set = await _with_files(test_db, dup_set.id)
+    outcome = await DeletionPipeline(test_db, dry_run=False).delete_set(dup_set)
+
+    history = (await test_db.execute(select(DeletionHistory))).scalar_one()
+    assert not drop.exists()
+    assert history.error is None
+    assert outcome.warnings == ["Radarr not configured", "qBittorrent not configured"]
+
+
+@pytest.mark.asyncio
 async def test_delete_set_tells_every_other_server_the_file_is_gone(
     test_db, create_duplicate_set, create_duplicate_file, tmp_path, monkeypatch
 ):

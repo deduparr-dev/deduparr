@@ -73,6 +73,8 @@ class DeletionPipeline:
         self.sonarr_service = SonarrService(db)
         # Library folders per media server, as the server reports them
         self._library_roots: dict[str, list[str]] = {}
+        # Optional services a stage skipped, each once: a note, never an error
+        self._not_configured: dict[str, None] = {}
 
     async def _library_root(
         self, duplicate_file: DuplicateFile, located_path: Optional[str]
@@ -293,6 +295,7 @@ class DeletionPipeline:
                     outcome.space_reclaimed += file.file_size
             if history.error:
                 outcome.warnings.append(history.error)
+            outcome.warnings.extend(self._not_configured)
 
         for error in outcome.errors:
             logger.error(error)
@@ -577,13 +580,10 @@ class DeletionPipeline:
             return match.hash
 
         except ValueError as e:
-            # qBittorrent not configured - don't mark as success, record why it failed
             if "configuration not found" in str(e):
-                error_msg = "qBittorrent not configured"
-                logger.info(f"{error_msg}, skipping item removal for {file_path}")
-                history.error = (
-                    f"{history.error}; {error_msg}" if history.error else error_msg
-                )
+                note = "qBittorrent not configured"
+                logger.info(f"{note}, skipping item removal for {file_path}")
+                self._not_configured[note] = None
                 history.deleted_from_qbit = False
                 return None
             logger.error(f"qBittorrent removal failed: {e}")
@@ -699,16 +699,13 @@ class DeletionPipeline:
                 raise ValueError(f"Unknown media type: {media_type}")
 
         except ValueError as e:
-            # *arr service not configured
             if "configuration not found" in str(e):
                 service_name = "Radarr" if media_type == MediaType.MOVIE else "Sonarr"
-                error_msg = f"{service_name} not configured"
+                note = f"{service_name} not configured"
                 logger.info(
-                    f"{error_msg}, will delete via qBittorrent and disk cleanup: {file_path}"
+                    f"{note}, will delete via qBittorrent and disk cleanup: {file_path}"
                 )
-                history.error = (
-                    f"{history.error}; {error_msg}" if history.error else error_msg
-                )
+                self._not_configured[note] = None
                 history.deleted_from_arr = False
                 return None, None
             logger.error(f"*arr removal failed: {e}")

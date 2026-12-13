@@ -250,9 +250,20 @@ Files are then ranked the way Radarr/Sonarr rank upgrades:
 3. **Custom format score** - As calculated by the quality profile
 4. **Deduparr score** - Only breaks ties
 
-Radarr is used for movies and Sonarr for episodes; Radarr is called on `/api/v3`, Sonarr on `/api/v5` with a fallback to `/api/v3`. Tracked files are read from `moviefile` or `episodefile`. Files the *arr does not track yet are read from their names with `parse`, against the item's own quality profile. When the kept file is untracked, the deletion pipeline's existing rescan makes the *arr import it.
+Radarr is used for movies and Sonarr for episodes; Radarr is called on `/api/v3`, Sonarr on `/api/v5` with a fallback to `/api/v3`. Tracked files are read from `moviefile` or `episodefile`. Files the *arr does not track yet are read from their names with `parse`, against the item's own quality profile: Deduparr scores the custom formats `parse` reports with that profile, since the score `parse` gives is that of whichever item the title matches. When the kept file is untracked, the deletion pipeline's existing rescan makes the *arr import it.
 
-If any file in a duplicate set cannot be evaluated (no matching movie/series, *arr not configured or unreachable, or a quality the *arr cannot parse), the **whole set** uses Deduparr's score and the reason is logged. The two scales are never mixed within one set. Files ranked by the *arr show their quality and custom format score in the duplicate set (`file_metadata.arr_quality` and `file_metadata.arr_custom_format_score`).
+A title the *arr does not track at all (never added, or removed from the *arr but still on the media server) has no profile of its own. To rank its duplicates anyway, choose a **reference profile** for Radarr and for Sonarr under the setting, among the profiles the saved *arr lists. Every file of such a set is then read with `parse` and ranked against that profile; a set the *arr tracks keeps its own profile. None is chosen by default. Through the API, list the profiles and store the chosen id (an empty value goes back to none):
+
+```bash
+curl http://localhost:8655/api/config/arr-quality-profile/radarr/profiles
+curl -X PUT http://localhost:8655/api/config/radarr_reference_quality_profile \
+  -H "Content-Type: application/json" \
+  -d '{"value": "4"}'
+```
+
+`parse` reads a name, not a file: custom formats that test the size never match there, and for a title the *arr does not track, language formats set to "Original" cannot tell the original language, which comes from the movie or series.
+
+If any file in a duplicate set cannot be evaluated (no matching movie/series and no reference profile, *arr not configured or unreachable, or a quality the *arr cannot parse), the **whole set** uses Deduparr's score and the reason is logged. The two scales are never mixed within one set. Files ranked by the *arr show their quality and custom format score in the duplicate set (`file_metadata.arr_quality` and `file_metadata.arr_custom_format_score`).
 
 The setting applies when a duplicate set is created, or re-ranked because its files changed. Existing pending sets and keep choices made by hand are left as they are.
 

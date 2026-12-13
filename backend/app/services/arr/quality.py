@@ -1,5 +1,6 @@
 """
-Rank duplicate files the way Radarr/Sonarr would, using the item's quality profile.
+Rank duplicate files the way Radarr/Sonarr would, using the item's quality profile,
+or a reference profile the user chose for titles the *arr does not track.
 
 Mirrors the *arr upgrade logic (QualityModelComparer + custom format score):
 1. Position of the quality in the profile (a quality group counts as one rank)
@@ -34,6 +35,11 @@ from app.services.arr.sonarr_service import SonarrService
 logger = logging.getLogger(__name__)
 
 PREFER_ARR_QUALITY_PROFILE_KEY = "prefer_arr_quality_profile"
+# The profile ranking the titles Radarr (movies) or Sonarr (episodes) does not track
+REFERENCE_QUALITY_PROFILE_KEYS = {
+    MediaType.MOVIE: "radarr_reference_quality_profile",
+    MediaType.EPISODE: "sonarr_reference_quality_profile",
+}
 
 RankedFile = Tuple[MediaMetadata, int, bool]
 
@@ -82,6 +88,9 @@ def build_arr_quality(
 ) -> Optional[ArrQuality]:
     """
     Build an ArrQuality from a moviefile or episodefile resource, or a parsed file.
+
+    A parsed file carries no score, so its custom formats are scored against the
+    profile given, as the *arr scores them.
 
     Returns None if the *arr could not determine the file's quality.
     """
@@ -145,9 +154,12 @@ def _is_in_folder(file_path: str, folder: Optional[str]) -> bool:
 class ArrQualityRanker:
     """Evaluates duplicate files through Radarr/Sonarr, caching lookups per scan"""
 
-    def __init__(self, db: AsyncSession):
+    def __init__(
+        self, db: AsyncSession, reference_profiles: Dict[MediaType, int] | None = None
+    ):
         self.radarr_service = RadarrService(db)
         self.sonarr_service = SonarrService(db)
+        self.reference_profiles = reference_profiles or {}
         self._media_items: Dict[MediaType, List[MediaItem]] = {}
         self._profiles: Dict[Tuple[MediaType, int], QualityProfile] = {}
 
@@ -155,12 +167,26 @@ class ArrQualityRanker:
     async def from_config(cls, db: AsyncSession) -> Optional["ArrQualityRanker"]:
         """Create a ranker if 'Prefer *arr quality profile' is enabled"""
         result = await db.execute(
-            select(Config).where(Config.key == PREFER_ARR_QUALITY_PROFILE_KEY)
+            select(Config).where(
+                Config.key.in_(
+                    [
+                        PREFER_ARR_QUALITY_PROFILE_KEY,
+                        *REFERENCE_QUALITY_PROFILE_KEYS.values(),
+                    ]
+                )
+            )
         )
-        config = result.scalar_one_or_none()
-        if not config or config.value != "true":
+        config = {row.key: row.value or "" for row in result.scalars()}
+        if config.get(PREFER_ARR_QUALITY_PROFILE_KEY) != "true":
             return None
-        return cls(db)
+        return cls(
+            db,
+            {
+                media_type: int(config[key])
+                for media_type, key in REFERENCE_QUALITY_PROFILE_KEYS.items()
+                if config.get(key, "").isdigit()
+            },
+        )
 
     async def _get_client(self, media_type: MediaType) -> RadarrClient | SonarrClient:
         service = (
@@ -172,6 +198,20 @@ class ArrQualityRanker:
             return await service._get_client()
         except ValueError as e:
             raise ArrQualityUnavailable(str(e))
+
+    async def get_quality_profiles(self, media_type: MediaType) -> List[QualityProfile]:
+        """
+        The quality profiles of Radarr (movies) or Sonarr (episodes).
+
+        Raises:
+            ArrQualityUnavailable: If the *arr is not configured
+            ArrClientError: If the *arr request failed
+        """
+        client = await self._get_client(media_type)
+        try:
+            return await client.get_quality_profiles()
+        finally:
+            await client.close()
 
     async def _get_media_items(
         self, client: RadarrClient | SonarrClient, media_type: MediaType
@@ -214,6 +254,9 @@ class ArrQualityRanker:
         """
         Evaluate every file of a duplicate set with Radarr (movies) or Sonarr (episodes).
 
+        Against the profile of the item holding the files, or, when no item does,
+        the reference profile chosen for that *arr.
+
         Raises:
             ArrQualityUnavailable: If any file cannot be evaluated
         """
@@ -223,20 +266,29 @@ class ArrQualityRanker:
         try:
             media_items = await self._get_media_items(client, media_type)
             media_item = self._find_media_item(media_items, file_paths)
-            if not media_item:
+            if media_item:
+                media_id = media_item["id"]
+                profile = await self._get_profile(
+                    client, media_type, media_item["qualityProfileId"]
+                )
+                tracked_files = await (
+                    client.get_movie_files(media_id)
+                    if isinstance(client, RadarrClient)
+                    else client.get_episode_files_by_series_id(media_id)
+                )
+                resources = {f.get("path"): f for f in tracked_files}
+            elif media_type in self.reference_profiles:
+                # Every file is then parsed, so the set stays on one scale
+                profile = await self._get_profile(
+                    client, media_type, self.reference_profiles[media_type]
+                )
+                resources = {}
+                logger.info(
+                    f"No {arr_name} item holds {file_paths[0]}: ranking with the "
+                    f"reference quality profile '{profile.get('name')}'"
+                )
+            else:
                 raise ArrQualityUnavailable(f"no matching item in {arr_name}")
-
-            media_id = media_item["id"]
-            profile = await self._get_profile(
-                client, media_type, media_item["qualityProfileId"]
-            )
-
-            tracked_files = await (
-                client.get_movie_files(media_id)
-                if isinstance(client, RadarrClient)
-                else client.get_episode_files_by_series_id(media_id)
-            )
-            resources = {f.get("path"): f for f in tracked_files}
 
             qualities: Dict[str, ArrQuality] = {}
             for path in file_paths:

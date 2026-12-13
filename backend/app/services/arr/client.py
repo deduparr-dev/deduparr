@@ -84,6 +84,8 @@ class FormatItem(TypedDict, total=False):
 
 
 class QualityProfile(TypedDict, total=False):
+    id: int
+    name: str
     items: List[ProfileItem]
     formatItems: List[FormatItem]
 
@@ -335,12 +337,23 @@ class ArrClient:
             QualityProfile, _as_object(await self._request("GET", endpoint), endpoint)
         )
 
+    async def get_quality_profiles(self) -> List[QualityProfile]:
+        """Every quality profile"""
+        endpoint = "/qualityprofile"
+        return cast(
+            List[QualityProfile],
+            _as_list(await self._request("GET", endpoint), endpoint),
+        )
+
     async def _parse_file(self, file_path: str, parsed_info: str) -> ArrFile:
         """
         What the *arr reads from the name of a file it has not imported.
 
         Not /manualimport, which answers "Unknown" for such a file when it is
         given the item's ID, and no quality from Sonarr when it is not.
+
+        The score /parse gives is left out: it is the profile's of whichever item
+        the title matches, and 0 when none does.
         """
         endpoint = "/parse"
         answer = _as_object(
@@ -355,7 +368,6 @@ class ArrClient:
             {
                 "path": file_path,
                 "quality": info.get("quality"),
-                "customFormatScore": answer.get("customFormatScore"),
                 "customFormats": answer.get("customFormats"),
             },
         )

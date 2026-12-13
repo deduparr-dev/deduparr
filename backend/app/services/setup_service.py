@@ -140,7 +140,7 @@ class SetupService:
         }
 
     async def test_plex_connection(
-        self, auth_token: str, server_name: str
+        self, auth_token: str, server_name: str, server_url: str = ""
     ) -> Dict[str, str | bool | List[str]]:
         """
         Test Plex server connection
@@ -148,6 +148,8 @@ class SetupService:
         Args:
             auth_token: Encrypted Plex authentication token, blank for the stored one
             server_name: Name of the Plex server
+            server_url: Where to reach the server, without plex.tv; blank to find
+                it through plex.tv
 
         Returns:
             Dictionary with connection test results
@@ -156,6 +158,20 @@ class SetupService:
                   version (str), server_name (str), platform (str) if success
         """
         try:
+            if server_url:
+                token = await self.secret_or_stored(
+                    "plex_auth_token", auth_token, "plex_server_url", server_url
+                )
+                if not token:
+                    return {
+                        "success": False,
+                        "error": "Save the server URL before testing it: the stored "
+                        "Plex token is only sent to the saved one",
+                    }
+                return PlexService(
+                    encrypted_token=token, server_url=server_url
+                ).test_connection()
+
             auth_token = await self.secret_or_stored("plex_auth_token", auth_token)
 
             # Verify server exists in available servers
@@ -409,7 +425,9 @@ class SetupService:
 
         await self.db.execute(
             delete(Config).where(
-                Config.key.in_(("plex_auth_token", "plex_server_name"))
+                Config.key.in_(
+                    ("plex_auth_token", "plex_server_name", "plex_server_url")
+                )
             )
         )
         await drop_pending_sets(self.db, MediaServerType.PLEX)

@@ -51,7 +51,9 @@ class PlexAdapter:
         if self._service is None:
             result = await self._db.execute(
                 select(Config).where(
-                    Config.key.in_(("plex_auth_token", "plex_server_name"))
+                    Config.key.in_(
+                        ("plex_auth_token", "plex_server_name", "plex_server_url")
+                    )
                 )
             )
             config = {row.key: row.value for row in result.scalars().all()}
@@ -67,6 +69,7 @@ class PlexAdapter:
                     if config.get("plex_server_name")
                     else None
                 ),
+                server_url=config.get("plex_server_url") or None,
             )
         return self._service
 

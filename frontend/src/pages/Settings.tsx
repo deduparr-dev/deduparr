@@ -530,6 +530,8 @@ interface PlexSettingsProps {
   initialConfig: Awaited<ReturnType<typeof configAPI.getAll>>;
   selectedServer: string;
   setSelectedServer: (value: string) => void;
+  serverUrl: string;
+  setServerUrl: (value: string) => void;
   result?: ConnectionTestResult;
   recordTest: RecordTest;
 }
@@ -538,6 +540,8 @@ function PlexSettings({
   initialConfig,
   selectedServer,
   setSelectedServer,
+  serverUrl,
+  setServerUrl,
   result,
   recordTest,
 }: PlexSettingsProps) {
@@ -622,9 +626,25 @@ function PlexSettings({
             disabled={!serversData}
           />
 
-          {selectedServer && (
+          <div>
+            <Label htmlFor="plex-server-url">Server URL (optional)</Label>
+            <Input
+              id="plex-server-url"
+              type="url"
+              placeholder="http://192.168.1.10:32400"
+              value={serverUrl}
+              onChange={(e) => setServerUrl(e.target.value)}
+              className="mt-2"
+            />
+            <p className="text-sm text-muted-foreground mt-2">
+              Deduparr then reaches the server at this address, without asking plex.tv where it is.
+              Leave it empty to connect wherever plex.tv says the server is.
+            </p>
+          </div>
+
+          {(selectedServer || serverUrl) && (
             <Button
-              onClick={() => runTest(() => setupAPI.testPlex("", selectedServer))}
+              onClick={() => runTest(() => setupAPI.testPlex("", selectedServer, serverUrl))}
               disabled={isTesting}
             >
               Test Connection
@@ -860,6 +880,7 @@ function SettingsContent({
   const [smtpUser, setSmtpUser] = useState(initialConfig.smtp_user || "");
   const [smtpPassword, setSmtpPassword] = useState("");
   const [selectedServer, setSelectedServer] = useState(initialConfig.plex_server_name || "");
+  const [plexServerUrl, setPlexServerUrl] = useState(initialConfig.plex_server_url || "");
   const [radarrUrl, setRadarrUrl] = useState(initialConfig.radarr_url || "");
   const [radarrApiKey, setRadarrApiKey] = useState("");
   const [radarrPathMappings, setRadarrPathMappings] = useState(
@@ -941,9 +962,10 @@ function SettingsContent({
 
         await setupAPI.saveConfig(config);
 
-        // Path mappings are saved on their own so that clearing them works
+        // Path mappings and the Plex URL are saved on their own so that clearing them works
         await configAPI.setValue("radarr_path_mappings", radarrPathMappings);
         await configAPI.setValue("sonarr_path_mappings", sonarrPathMappings);
+        await configAPI.setValue("plex_server_url", plexServerUrl);
 
         // Invalidate caches to refetch fresh data from backend
         queryClient.invalidateQueries({ queryKey: ["config"] });
@@ -992,6 +1014,7 @@ function SettingsContent({
     setSmtpUser(initialConfig.smtp_user || "");
     setSmtpPassword("");
     setSelectedServer(initialConfig.plex_server_name || "");
+    setPlexServerUrl(initialConfig.plex_server_url || "");
     setRadarrUrl(initialConfig.radarr_url || "");
     setRadarrApiKey("");
     setSonarrUrl(initialConfig.sonarr_url || "");
@@ -1089,6 +1112,8 @@ function SettingsContent({
               initialConfig={initialConfig}
               selectedServer={selectedServer}
               setSelectedServer={setSelectedServer}
+              serverUrl={plexServerUrl}
+              setServerUrl={setPlexServerUrl}
               result={testResults.plex}
               recordTest={recordTest}
             />

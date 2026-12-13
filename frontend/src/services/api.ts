@@ -209,6 +209,7 @@ export interface LogsResponse {
 export interface AppConfig {
   plex_auth_token?: string;
   plex_server_name?: string;
+  plex_server_url?: string; // reach the server here instead of through plex.tv
   plex_libraries?: string;
   jellyfin_libraries?: string;
   radarr_url?: string;
@@ -505,10 +506,10 @@ export const setupAPI = {
   logoutPlex: () => postAPI<SaveResponse, Record<string, never>>("/api/setup/plex/logout", {}),
 
   // Service testing; a blank token, key or password tests the saved one
-  testPlex: (authToken: string, serverName: string) =>
-    postAPI<ServiceTestResponse, { auth_token: string; server_name: string }>(
+  testPlex: (authToken: string, serverName: string, serverUrl?: string) =>
+    postAPI<ServiceTestResponse, { auth_token: string; server_name: string; server_url?: string }>(
       "/api/setup/test/plex",
-      { auth_token: authToken, server_name: serverName }
+      { auth_token: authToken, server_name: serverName, server_url: serverUrl }
     ),
   testJellyfin: (config: JellyfinConfig) =>
     postAPI<ServiceTestResponse, JellyfinConfig>("/api/setup/test/jellyfin", config),

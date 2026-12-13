@@ -32,7 +32,7 @@ flowchart LR
     end
 
     Backend --> Database[("SQLite or PostgreSQL")]
-    MediaServer --> Plex["Plex, through plex.tv"]
+    MediaServer --> Plex["Plex, at its URL or through plex.tv"]
     MediaServer --> Jellyfin["Jellyfin"]
     MediaServer -->|"probes"| Files[("Media files")]
     Deletion -->|"deletes"| Files
@@ -106,7 +106,7 @@ without a Jellyfin install; demo.jellyfin.org is a real one to check against.
 
 ### Plex OAuth Authentication Flow
 
-Unlike typical Plex integrations using direct server URLs or manual X-Plex-Token entry, this project uses **plex.tv OAuth with PIN login ONLY**:
+Unlike typical Plex integrations using manual X-Plex-Token entry, this project gets its token from **plex.tv OAuth with PIN login ONLY**:
 
 ```mermaid
 sequenceDiagram
@@ -133,7 +133,10 @@ sequenceDiagram
     Note over Backend: Stored in Config:<br/>plex_auth_token, plex_server_name
 ```
 
-`PlexService` reads the token back on demand to connect to Plex servers.
+`PlexService` reads the token back on demand to connect to the server: at
+`plex_server_url` when one is set in Settings, with no plex.tv call at all, or
+else through plex.tv, which lists the server's addresses and relays it when none
+answers. A connection test sends the stored token only to the stored URL.
 
 **Security Features:**
 - **Encrypted secrets**: tokens, API keys and passwords are stored encrypted with Fernet (`cryptography`), under a key derived from the key file; startup converts older signed or plain values. The API returns a set secret only as `SECRET_MASK`, and sending the mask or a blank back keeps the stored one, until its service is disconnected by emptying the URL. A connection test sends a stored secret only to the server stored with it
@@ -142,9 +145,10 @@ sequenceDiagram
 - **Secure Logging**: secrets are never logged, not even in part; a logging filter masks known patterns
 
 **Critical:** 
-- For **Plex**, never use direct server URLs and never support manual token
-  entry - OAuth only. This rule is specific to Plex; Jellyfin is configured
-  with a URL and an admin API key, which is the only thing it offers.
+- For **Plex**, never support manual token entry - OAuth only. The optional
+  server URL says where the server is, not who signs in. This rule is specific
+  to Plex; Jellyfin is configured with a URL and an admin API key, which is the
+  only thing it offers.
 - Always authenticate via plex.tv token first
 - Tokens/API keys are encrypted using `services/shared/security.py`
 - Use `get_token_manager()` for encrypting and reading back secrets (`encrypt()`/`decrypt()`; works for any service)
@@ -292,8 +296,9 @@ dashboard counts deletions the same way (`DeletionHistory.is_complete`).
 ### Plex API (`plexapi`)
 
 - OAuth PIN through plex.tv's `/api/v2/pins` (with `requests`), then `MyPlexAccount`
-- Server connection via `account.resource(name).connect()`. It can take half a minute, so
-  a deletion run keeps its connection until it is lost
+- Server connection via `account.resource(name).connect()`, or `PlexServer(url, token)`
+  when a server URL is set. The first can take half a minute, so a deletion run keeps
+  its connection until it is lost
 - `plexapi` and `requests` are synchronous, so every call goes through `asyncio.to_thread`
 - Logging out revokes the token with `account.signout()`. Only that sign-in ends:
   the account's other tokens keep working

@@ -310,8 +310,6 @@ def test_test_connection_success(
     result = service.test_connection()
 
     assert result["success"] is True
-    assert result["username"] == "testuser"
-    assert result["email"] == "test@example.com"
     assert result["server_name"] == "Test Plex Server"
     assert result["version"] == "1.32.5"
 

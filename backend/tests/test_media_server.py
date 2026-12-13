@@ -23,6 +23,7 @@ from app.services.media_server.plex_adapter import PlexAdapter
 from app.services.media_server.plex_service import PlexAuthService
 from app.services.setup_service import SetupService
 from app.services.shared.security import pin_cache
+from tests.conftest import encrypt_test_password
 
 
 def test_server_patterns_do_not_discard_titles_containing_extra():
@@ -362,6 +363,35 @@ async def test_plex_adapter_builds_the_service_from_stored_credentials(test_db):
 
     assert service.encrypted_token == "encrypted-token"
     assert service.server_name == "Living Room"
+
+
+@pytest.mark.asyncio
+async def test_plex_adapter_reaches_plex_at_its_url_without_plex_tv(test_db):
+    """
+    A server URL is where Plex is reached: plex.tv is asked for no sign-in, no
+    list of the account's servers and no relay, so a server it advertises at an
+    address Deduparr cannot reach is still found on the LAN.
+    """
+    test_db.add_all(
+        [
+            Config(key="plex_auth_token", value=encrypt_test_password("plex-token")),
+            Config(key="plex_server_name", value="Living Room"),
+            Config(key="plex_server_url", value="http://192.168.1.10:32400"),
+        ]
+    )
+    await test_db.commit()
+
+    with (
+        patch("app.services.media_server.plex_service.MyPlexAccount") as plex_tv,
+        patch("app.services.media_server.plex_service.PlexServer") as server,
+    ):
+        server.return_value.fetchItem.return_value = MagicMock(locations=[])
+        assert await PlexAdapter(test_db).refresh_item("12") is True
+
+    server.assert_called_once_with(
+        baseurl="http://192.168.1.10:32400", token="plex-token", timeout=10
+    )
+    plex_tv.assert_not_called()
 
 
 @pytest.mark.asyncio

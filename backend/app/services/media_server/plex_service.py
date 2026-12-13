@@ -1,6 +1,7 @@
 """
 Plex service for interacting with Plex Media Server
-Uses OAuth PIN authentication via plex.tv with token encryption
+Uses OAuth PIN authentication via plex.tv with token encryption, and reaches the
+server at its configured URL, or through plex.tv when none is set
 """
 
 import asyncio
@@ -67,8 +68,6 @@ class PlexConnectionTestResult(TypedDict):
     """Connection test result"""
 
     success: bool
-    username: str
-    email: str
     server_name: str
     version: str
     platform: str
@@ -300,6 +299,7 @@ class PlexService:
         self,
         encrypted_token: Optional[str] = None,
         server_name: Optional[str] = None,
+        server_url: Optional[str] = None,
     ):
         """
         Initialize Plex service
@@ -307,9 +307,11 @@ class PlexService:
         Args:
             encrypted_token: Encrypted plex.tv OAuth token
             server_name: Name of the Plex server to connect to
+            server_url: Where to reach the server; plex.tv finds it when None
         """
         self.encrypted_token = encrypted_token or settings.plex_auth_token
         self.server_name = server_name or getattr(settings, "plex_server_name", None)
+        self.server_url = server_url
         self._server: Optional[PlexServer] = None
         self._account: Optional[MyPlexAccount] = None
         self._decrypted_token: Optional[str] = None
@@ -355,6 +357,23 @@ class PlexService:
 
     def _get_server(self) -> PlexServer:
         """Get or create Plex server connection with retry logic and graceful degradation"""
+        if self._server is None and self.server_url:
+            # The configured address, with no plex.tv sign-in, discovery or relay
+            token = self._get_decrypted_token()
+            try:
+                self._server = PlexServer(
+                    baseurl=self.server_url, token=token, timeout=10
+                )
+                logger.info(f"Connected to Plex server at {self.server_url}")
+            except Unauthorized:
+                raise ValueError(
+                    f"The Plex server at {self.server_url} refused the token"
+                )
+            except Exception as e:
+                raise PlexConnectionError(
+                    f"Could not connect to Plex at {self.server_url}: {e}"
+                )
+
         if self._server is None:
             account = self._get_account()
             decrypted_token = self._get_decrypted_token()
@@ -472,13 +491,10 @@ class PlexService:
     ) -> Union[PlexConnectionTestResult, PlexConnectionTestError]:
         """Test connection to Plex server"""
         try:
-            account = self._get_account()
             server = self._get_server()
 
             return {
                 "success": True,
-                "username": account.username,
-                "email": account.email,
                 "server_name": server.friendlyName,
                 "version": server.version,
                 "platform": server.platform,

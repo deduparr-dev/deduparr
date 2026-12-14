@@ -1,6 +1,6 @@
 # Core dependencies
-fastapi==0.165.1
-uvicorn[standard]==0.55.0
+fastapi==0.167.0
+uvicorn[standard]==0.56.0
 pydantic==2.14.4
 pydantic-settings==2.16.4
 

@@ -139,6 +139,38 @@ async def test_test_plex_connection_success(test_db):
 
 
 @pytest.mark.asyncio
+async def test_test_plex_connection_sends_the_token_only_to_the_saved_url(test_db):
+    """
+    With no login, anyone could otherwise have the account's Plex token sent to
+    a server of their own by testing its address.
+    """
+    test_db.add_all(
+        [
+            Config(key="plex_auth_token", value=encrypt_test_password("plex-token")),
+            Config(key="plex_server_url", value="http://192.168.1.10:32400"),
+        ]
+    )
+    await test_db.commit()
+    setup_service = SetupService(test_db)
+
+    with patch("app.services.media_server.plex_service.PlexServer") as server:
+        elsewhere = await setup_service.test_plex_connection(
+            "", "", "http://elsewhere:32400"
+        )
+        server.assert_not_called()
+        saved = await setup_service.test_plex_connection(
+            "", "", "http://192.168.1.10:32400"
+        )
+
+    assert elsewhere["success"] is False
+    assert "Save the server URL" in elsewhere["error"]
+    assert saved["success"] is True
+    server.assert_called_once_with(
+        baseurl="http://192.168.1.10:32400", token="plex-token", timeout=10
+    )
+
+
+@pytest.mark.asyncio
 async def test_test_plex_connection_server_not_found(test_db):
     """Test Plex connection when server is not found"""
     with patch(

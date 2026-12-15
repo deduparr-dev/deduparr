@@ -146,6 +146,7 @@ async def test_plex_logout_forgets_plex_and_nothing_else(test_db):
         [
             Config(key="plex_auth_token", value="token"),
             Config(key="plex_server_name", value="server"),
+            Config(key="plex_server_url", value="http://plex:32400"),
             Config(key="jellyfin_url", value="http://jellyfin:8096"),
             Config(key="jellyfin_api_key", value="key"),
         ]

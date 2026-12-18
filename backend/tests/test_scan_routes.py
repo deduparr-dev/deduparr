@@ -2,9 +2,12 @@
 Tests for scan API routes
 """
 
+import asyncio
+import threading
+
 import pytest
 from datetime import datetime, timezone
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 from sqlalchemy import func, select
 from sqlalchemy.orm import selectinload
 
@@ -23,6 +26,7 @@ from app.services.scan.runner import (
 from app.services.scan.scoring_engine import MediaMetadata, ScoringEngine
 from app.models import Config, ScoringRule, DuplicateSet, DuplicateFile
 from app.models.duplicate import DuplicateStatus, MediaType
+from tests.conftest import encrypt_test_password
 
 
 @pytest.mark.asyncio
@@ -677,6 +681,97 @@ async def test_delete_reports_a_file_it_could_not_find(
     assert "none of the files to keep is on disk" in data["errors"][0]
     await test_db.refresh(dup_set)
     assert dup_set.status == DuplicateStatus.PENDING
+
+
+@pytest.fixture
+async def plex(test_db):
+    """Plex as plexapi presents it: plex.tv signs in, and the server answers."""
+    test_db.add_all(
+        [
+            Config(key="plex_auth_token", value=encrypt_test_password("plex-token")),
+            Config(key="plex_server_name", value="Plex"),
+        ]
+    )
+    await test_db.commit()
+    server = MagicMock()
+    server.library.sections.return_value = []
+    server.fetchItem.return_value = MagicMock(locations=[])
+    with patch("app.services.media_server.plex_service.MyPlexAccount") as account:
+        account.return_value.resource.return_value.connect.return_value = server
+        yield account, server
+
+
+async def _plex_set(create_duplicate_set, create_duplicate_file, tmp_path, title):
+    drop, keep = tmp_path / f"{title}.720p.mkv", tmp_path / f"{title}.1080p.mkv"
+    drop.write_bytes(b"d" * 3)
+    keep.write_bytes(b"k" * 8)
+    dup_set = await create_duplicate_set(title=title, media_server="plex")
+    await create_duplicate_file(dup_set.id, file_path=str(drop), file_size=3)
+    await create_duplicate_file(dup_set.id, file_path=str(keep), file_size=8, keep=True)
+    return dup_set
+
+
+@pytest.mark.asyncio
+async def test_health_answers_while_plex_is_slow(
+    client, plex, create_duplicate_set, create_duplicate_file, tmp_path
+):
+    """
+    Docker's healthcheck asks /health while a deletion waits on Plex, which can
+    take half a minute through its relay. Plex is called from a worker thread,
+    so the API keeps answering instead of the container being killed.
+    """
+    _, server = plex
+    reached, release = threading.Event(), threading.Event()
+    released_in_time = []
+
+    def slow_fetch(rating_key):
+        reached.set()
+        released_in_time.append(release.wait(timeout=5))
+        return MagicMock(locations=[])
+
+    server.fetchItem.side_effect = slow_fetch
+    dup_set = await _plex_set(
+        create_duplicate_set, create_duplicate_file, tmp_path, "Slow"
+    )
+
+    deletion = asyncio.create_task(
+        client.post(
+            f"/api/scan/duplicates/{dup_set.id}/delete", json={"dry_run": False}
+        )
+    )
+    async with asyncio.timeout(10):
+        while not reached.is_set():
+            await asyncio.sleep(0.01)
+    health = await client.get("/health")
+    release.set()
+    response = await deletion
+
+    assert health.status_code == 200
+    # /health answered while Plex was still busy
+    assert released_in_time == [True]
+    assert response.json()["files_deleted"] == 1
+
+
+@pytest.mark.asyncio
+async def test_delete_all_connects_to_plex_once(
+    client, plex, create_duplicate_set, create_duplicate_file, tmp_path
+):
+    """
+    Signing in to plex.tv and connecting to the server can take half a minute,
+    and a pass did both again for every file it deleted.
+    """
+    account, server = plex
+    for title in ("One", "Two"):
+        await _plex_set(create_duplicate_set, create_duplicate_file, tmp_path, title)
+
+    response = await client.post(
+        "/api/scan/duplicates/delete-all", json={"dry_run": False}
+    )
+
+    assert response.json()["files_deleted"] == 2
+    assert server.fetchItem.call_count == 2
+    account.assert_called_once()
+    account.return_value.resource.return_value.connect.assert_called_once()
 
 
 @pytest.mark.asyncio

@@ -202,6 +202,9 @@ const server = http.createServer(async (req, res) => {
     res.writeHead(200).end();
     return undefined;
   }
+  if (v3 === "/qualityprofile") {
+    return json(res, 200, state.qualityProfiles);
+  }
   if (/^\/qualityprofile\/\d+$/.test(v3)) {
     const id = Number(v3.split("/").pop());
     const profile = state.qualityProfiles.find((p) => p.id === id);

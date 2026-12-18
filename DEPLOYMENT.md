@@ -186,7 +186,7 @@ Each file to delete goes through stages 1-4, in this order; stage 5 runs once pe
 
 ### When the Media Server and Radarr/Sonarr See Different Paths
 
-Deduparr matches the files your media server (Plex or Jellyfin) reports with the movies and episodes Radarr and Sonarr track by comparing their paths. If the containers mount the same library under different paths (for example `/movies` in Plex and `/data/movies` in Radarr), nothing matches: Deduparr cannot tell which files Radarr/Sonarr track, so the *arr quality profile ranking falls back to Deduparr's own score, and files are removed as if the *arr did not know them.
+Deduparr matches the files your media server (Plex or Jellyfin) reports with the movies and episodes Radarr and Sonarr track by comparing their paths. If the containers mount the same library under different paths (for example `/movies` in Plex and `/data/movies` in Radarr), nothing matches: Deduparr cannot tell which files Radarr/Sonarr track, so the *arr quality profile ranking falls back to Deduparr's own score (or to the reference profile, if you chose one), and files are removed as if the *arr did not know them.
 
 Fix it in **Settings → Radarr** (and **Sonarr**) under **Path mappings**. Write one mapping per line, as `path in the *arr=path in the media server`:
 

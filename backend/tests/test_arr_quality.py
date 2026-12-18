@@ -22,6 +22,7 @@ from app.services.arr.client import (
 )
 from app.services.arr.quality import (
     PREFER_ARR_QUALITY_PROFILE_KEY,
+    REFERENCE_QUALITY_PROFILE_KEYS,
     ArrQuality,
     ArrQualityRanker,
     ArrQualityUnavailable,
@@ -270,12 +271,15 @@ def radarr_client_mock() -> AsyncMock:
     client.get_movie_files.return_value = [
         resource("/movies/Film (2020)/Film.WEBDL-1080p.mkv", 3, "WEBDL-1080p")
     ]
-    client.parse_file.return_value = resource(
-        "/downloads/Film.2020.Remux-1080p.mkv",
-        30,
-        "Remux-1080p",
-        custom_format_score=500,
-    )
+    client.parse_file.return_value = {
+        **resource(
+            "/downloads/Film.2020.Remux-1080p.mkv",
+            30,
+            "Remux-1080p",
+            custom_format_score=None,
+        ),
+        "customFormats": [{"id": 1, "name": "HDR"}],
+    }
     return client
 
 
@@ -368,6 +372,119 @@ async def test_evaluate_unavailable_when_media_not_matched(test_db):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("stored", [None, ""], ids=["never set", "set to none"])
+async def test_untracked_title_uses_deduparr_score_without_reference_profile(
+    test_db, stored
+):
+    test_db.add(Config(key=PREFER_ARR_QUALITY_PROFILE_KEY, value="true"))
+    if stored is not None:
+        test_db.add(
+            Config(key=REFERENCE_QUALITY_PROFILE_KEYS[MediaType.MOVIE], value=stored)
+        )
+    await test_db.commit()
+    ranker = await ArrQualityRanker.from_config(test_db)
+    client = radarr_client_mock()
+
+    with patch.object(ranker.radarr_service, "_get_client", return_value=client):
+        with pytest.raises(ArrQualityUnavailable, match="no matching item in Radarr"):
+            await ranker.evaluate(MediaType.MOVIE, ["/elsewhere/x.mkv"])
+
+    client.get_quality_profile.assert_not_awaited()
+
+
+def parse_answer(quality_id: int, quality_name: str, score: int = 0) -> dict:
+    """/parse as Radarr answers it: custom formats as references, scored against
+    the movie the title matches, 0 when it matches none"""
+    return {
+        "parsedMovieInfo": {
+            "quality": {
+                "quality": {"id": quality_id, "name": quality_name},
+                "revision": {"version": 1, "real": 0, "isRepack": False},
+            },
+        },
+        "languages": [{"id": 1, "name": "English"}],
+        "customFormats": [{"id": 1, "name": "HDR"}],
+        "customFormatScore": score,
+    }
+
+
+@pytest.mark.asyncio
+async def test_reference_profile_ranks_only_titles_the_arr_does_not_track(test_db):
+    test_db.add_all(
+        [
+            Config(key=PREFER_ARR_QUALITY_PROFILE_KEY, value="true"),
+            Config(key=REFERENCE_QUALITY_PROFILE_KEYS[MediaType.MOVIE], value="7"),
+        ]
+    )
+    await test_db.commit()
+    ranker = await ArrQualityRanker.from_config(test_db)
+    # Unlike the movie's own profile, it ranks WEB-DL above Blu-ray
+    reference = {
+        "id": 7,
+        "name": "Reference",
+        "items": [
+            {"quality": {"id": 7, "name": "Bluray-1080p"}, "items": []},
+            {"quality": {"id": 3, "name": "WEBDL-1080p"}, "items": []},
+        ],
+        "formatItems": [{"format": 1, "name": "HDR", "score": 1500}],
+    }
+    answers = {
+        "/movie": radarr_client_mock().get_movie.return_value,
+        "/qualityprofile/4": PROFILE,
+        "/qualityprofile/7": reference,
+        "/moviefile": [
+            resource("/movies/Film (2020)/Film.WEBDL-1080p.mkv", 3, "WEBDL-1080p")
+        ],
+    }
+    parsed = {
+        "Gone.2019.1080p.BluRay.mkv": parse_answer(7, "Bluray-1080p"),
+        "Gone.2019.1080p.WEB-DL.mkv": parse_answer(3, "WEBDL-1080p"),
+        "Film.WEBDL-1080p.mkv": parse_answer(3, "WEBDL-1080p", score=500),
+        "Film.2020.Remux-1080p.mkv": parse_answer(30, "Remux-1080p", score=500),
+    }
+
+    async def answer(method, endpoint, params=None, json_data=None):
+        return parsed[params["title"]] if endpoint == "/parse" else answers[endpoint]
+
+    client = RadarrClient(base_url="http://radarr:7878", api_key="key")
+    with (
+        patch.object(client, "_request", AsyncMock(side_effect=answer)),
+        patch.object(ranker.radarr_service, "_get_client", return_value=client),
+    ):
+        untracked = await ranker.evaluate(
+            MediaType.MOVIE,
+            [
+                "/movies/Gone (2019)/Gone.2019.1080p.BluRay.mkv",
+                "/movies/Gone (2019)/Gone.2019.1080p.WEB-DL.mkv",
+            ],
+        )
+        tracked = await ranker.evaluate(
+            MediaType.MOVIE,
+            [
+                "/movies/Film (2020)/Film.WEBDL-1080p.mkv",
+                "/downloads/Film.2020.Remux-1080p.mkv",
+            ],
+        )
+
+    # Not in Radarr: the reference profile ranks every copy, with its own scores
+    assert untracked["/movies/Gone (2019)/Gone.2019.1080p.BluRay.mkv"] == ArrQuality(
+        quality_name="Bluray-1080p",
+        quality_rank=0,
+        revision=(1, 0),
+        custom_format_score=1500,
+    )
+    assert untracked["/movies/Gone (2019)/Gone.2019.1080p.WEB-DL.mkv"].quality_rank == 1
+    # In Radarr: the movie's own profile ranks every copy, untracked ones too
+    assert tracked["/movies/Film (2020)/Film.WEBDL-1080p.mkv"].quality_rank == 0
+    assert tracked["/downloads/Film.2020.Remux-1080p.mkv"] == ArrQuality(
+        quality_name="Remux-1080p",
+        quality_rank=3,
+        revision=(1, 0),
+        custom_format_score=500,
+    )
+
+
+@pytest.mark.asyncio
 async def test_evaluate_unavailable_when_quality_unparsed(test_db):
     client = radarr_client_mock()
     client.parse_file.return_value = resource(
@@ -426,7 +543,6 @@ async def test_parse_file_reads_the_quality_from_the_file_name(
 
     assert requests[0].url.params["title"] == "Film.1080p.BluRay.mkv"
     assert parsed["quality"] == quality
-    assert parsed["customFormatScore"] == 500
 
 
 @pytest.mark.asyncio

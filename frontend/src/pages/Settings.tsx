@@ -21,6 +21,7 @@ import {
   configAPI,
   runConnectionTest,
   setupAPI,
+  type ArrName,
   type ConnectionTestResult,
   type PlexServer,
   type ServiceConfig,
@@ -39,6 +40,8 @@ const tabs = [
 ];
 
 type RecordTest = (service: string, result: ConnectionTestResult) => void;
+
+const ARRS: ArrName[] = ["radarr", "sonarr"];
 
 /** A Test button's pending state, and how to run its test. */
 function useConnectionTest(service: string, recordTest: RecordTest) {
@@ -94,11 +97,59 @@ function TestResultBadge({ result, testing }: { result?: ConnectionTestResult; t
   );
 }
 
+/** The profile ranking the duplicates of the titles one *arr does not track */
+function ReferenceProfileSelect({
+  arr,
+  value,
+  onChange,
+}: {
+  arr: ArrName;
+  value: string;
+  onChange: (value: string) => void;
+}) {
+  const { data: profiles, error } = useQuery({
+    queryKey: ["arrQualityProfiles", arr],
+    queryFn: () => configAPI.getArrQualityProfiles(arr),
+    staleTime: 5 * 60 * 1000,
+    retry: false,
+  });
+  const id = `${arr}-reference-quality-profile`;
+
+  return (
+    <div>
+      <Label htmlFor={id} className="block">
+        Titles {arr === "radarr" ? "Radarr" : "Sonarr"} does not track
+      </Label>
+      <select
+        id={id}
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+        className="mt-2 max-w-xs w-full h-10 px-3 rounded-md border border-border bg-card text-foreground focus-visible:outline-none focus-visible:border-muted-foreground"
+      >
+        <option value="">Deduparr&apos;s score</option>
+        {/* The saved profile, while the list loads or when the *arr no longer lists it */}
+        {value && !profiles?.some((profile) => String(profile.id) === value) && (
+          <option value={value}>Profile {value}</option>
+        )}
+        {profiles?.map((profile) => (
+          <option key={profile.id} value={String(profile.id)}>
+            {profile.name}
+          </option>
+        ))}
+      </select>
+      {error && <p className="text-sm text-destructive mt-2">{error.message}</p>}
+    </div>
+  );
+}
+
 function GeneralSettings({
   deepScanEnabled,
   setDeepScanEnabled,
   preferArrQualityProfile,
   setPreferArrQualityProfile,
+  referenceProfiles,
+  setReferenceProfile,
+  configuredArrs,
   arrFollowKeptCopy,
   setArrFollowKeptCopy,
   emailNotificationsEnabled,
@@ -131,6 +182,10 @@ function GeneralSettings({
   setDeepScanEnabled: (value: boolean) => void;
   preferArrQualityProfile: boolean;
   setPreferArrQualityProfile: (value: boolean) => void;
+  referenceProfiles: Record<ArrName, string>;
+  setReferenceProfile: (arr: ArrName, value: string) => void;
+  /** The *arrs saved with a URL and an API key, whose profiles can be listed */
+  configuredArrs: ArrName[];
   arrFollowKeptCopy: boolean;
   setArrFollowKeptCopy: (value: boolean) => void;
   emailNotificationsEnabled: boolean;
@@ -229,6 +284,22 @@ function GeneralSettings({
                 scans.
               </p>
             </div>
+            {preferArrQualityProfile && configuredArrs.length > 0 && (
+              <div className="mt-4 space-y-4">
+                <p className="text-sm text-muted-foreground">
+                  Titles Radarr/Sonarr do not track can be ranked with one of their quality
+                  profiles, from the quality and custom formats they read in the file names.
+                </p>
+                {configuredArrs.map((arr) => (
+                  <ReferenceProfileSelect
+                    key={arr}
+                    arr={arr}
+                    value={referenceProfiles[arr]}
+                    onChange={(value) => setReferenceProfile(arr, value)}
+                  />
+                ))}
+              </div>
+            )}
           </div>
         </div>
 
@@ -846,6 +917,14 @@ function SettingsContent({
   const [preferArrQualityProfile, setPreferArrQualityProfile] = useState(
     initialConfig.prefer_arr_quality_profile === "true"
   );
+  const savedReferenceProfiles = (): Record<ArrName, string> => ({
+    radarr: initialConfig.radarr_reference_quality_profile || "",
+    sonarr: initialConfig.sonarr_reference_quality_profile || "",
+  });
+  const [referenceProfiles, setReferenceProfiles] = useState(savedReferenceProfiles);
+  const configuredArrs = ARRS.filter(
+    (arr) => initialConfig[`${arr}_url` as const] && initialConfig[`${arr}_api_key` as const]
+  );
   const [arrFollowKeptCopy, setArrFollowKeptCopy] = useState(
     initialConfig.arr_follow_kept_copy !== "false"
   );
@@ -941,9 +1020,12 @@ function SettingsContent({
 
         await setupAPI.saveConfig(config);
 
-        // Path mappings are saved on their own so that clearing them works
+        // Path mappings and reference profiles are saved on their own so that clearing them works
         await configAPI.setValue("radarr_path_mappings", radarrPathMappings);
         await configAPI.setValue("sonarr_path_mappings", sonarrPathMappings);
+        for (const arr of ARRS) {
+          await configAPI.setValue(`${arr}_reference_quality_profile`, referenceProfiles[arr]);
+        }
 
         // Invalidate caches to refetch fresh data from backend
         queryClient.invalidateQueries({ queryKey: ["config"] });
@@ -982,6 +1064,7 @@ function SettingsContent({
     // Reset all state to initial values
     setDeepScanEnabled(initialConfig.enable_deep_scan === "true");
     setPreferArrQualityProfile(initialConfig.prefer_arr_quality_profile === "true");
+    setReferenceProfiles(savedReferenceProfiles());
     setArrFollowKeptCopy(initialConfig.arr_follow_kept_copy !== "false");
     setJellyfinUrl(initialConfig.jellyfin_url || "");
     setJellyfinApiKey("");
@@ -1055,6 +1138,11 @@ function SettingsContent({
               setDeepScanEnabled={setDeepScanEnabled}
               preferArrQualityProfile={preferArrQualityProfile}
               setPreferArrQualityProfile={setPreferArrQualityProfile}
+              referenceProfiles={referenceProfiles}
+              setReferenceProfile={(arr, value) =>
+                setReferenceProfiles((prev) => ({ ...prev, [arr]: value }))
+              }
+              configuredArrs={configuredArrs}
               arrFollowKeptCopy={arrFollowKeptCopy}
               setArrFollowKeptCopy={setArrFollowKeptCopy}
               emailNotificationsEnabled={emailNotificationsEnabled}

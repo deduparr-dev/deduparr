@@ -1071,6 +1071,40 @@ async def test_delete_set_counts_a_deleted_file_when_the_refresh_fails(
 
 
 @pytest.mark.asyncio
+async def test_a_service_not_configured_is_a_note_and_not_an_error(
+    test_db, create_duplicate_set, create_duplicate_file, tmp_path, monkeypatch
+):
+    """It showed every deletion as Partial, as a refresh that failed does."""
+    server = AsyncMock()
+    server.refresh_item.side_effect = [True, Exception("timed out")]
+    monkeypatch.setattr(
+        "app.services.deletion.pipeline.get_media_server",
+        AsyncMock(return_value=server),
+    )
+    dup_set = await create_duplicate_set(media_server="plex")
+    for name in ("keep", "first", "second"):
+        path = tmp_path / f"{name}.mkv"
+        path.write_bytes(b"x")
+        await create_duplicate_file(
+            dup_set.id, file_path=str(path), file_size=1, keep=name == "keep"
+        )
+
+    outcome = await DeletionPipeline(test_db, dry_run=False).delete_set(
+        await _with_files(test_db, dup_set.id)
+    )
+
+    errors = await test_db.scalars(
+        select(DeletionHistory.error).order_by(DeletionHistory.id)
+    )
+    assert errors.all() == [None, "Plex refresh failed: timed out"]
+    assert outcome.warnings == [
+        "Radarr not configured; qBittorrent not configured",
+        "Radarr not configured; qBittorrent not configured; "
+        "Plex refresh failed: timed out",
+    ]
+
+
+@pytest.mark.asyncio
 async def test_delete_set_tells_every_other_server_the_file_is_gone(
     test_db, create_duplicate_set, create_duplicate_file, tmp_path, monkeypatch
 ):

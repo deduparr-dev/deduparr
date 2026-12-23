@@ -54,8 +54,7 @@ class DeletionHistory(Base):
         """
         Whether the deletion succeeded: the file is gone.
 
-        Anything else a stage reported, such as an unconfigured service or a
-        failed media server refresh, is a note in error, as the deletion's own
-        result treats it.
+        Anything else a stage reported, such as a failed media server refresh,
+        is a note in error, as the deletion's own result treats it.
         """
         return bool(self.deleted_from_disk)

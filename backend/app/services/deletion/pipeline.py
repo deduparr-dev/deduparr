@@ -73,6 +73,9 @@ class DeletionPipeline:
         self.sonarr_service = SonarrService(db)
         # Library folders per media server, as the server reports them
         self._library_roots: dict[str, list[str]] = {}
+        # What the current file's stages skipped: a note for the result, not an
+        # error for the history
+        self._not_configured: list[str] = []
 
     async def _library_root(
         self, duplicate_file: DuplicateFile, located_path: Optional[str]
@@ -291,8 +294,9 @@ class DeletionPipeline:
                 # season pack that seeds on
                 if links - 1 - bool(history.qbit_torrent_hash) <= 0:
                     outcome.space_reclaimed += file.file_size
-            if history.error:
-                outcome.warnings.append(history.error)
+            note = "; ".join(filter(None, [*self._not_configured, history.error]))
+            if note:
+                outcome.warnings.append(note)
 
         for error in outcome.errors:
             logger.error(error)
@@ -329,6 +333,7 @@ class DeletionPipeline:
         Raises:
             ValueError: If file not found or already has deletion history
         """
+        self._not_configured = []
         result = await self.db.execute(
             select(DuplicateFile)
             .options(
@@ -577,13 +582,10 @@ class DeletionPipeline:
             return match.hash
 
         except ValueError as e:
-            # qBittorrent not configured - don't mark as success, record why it failed
             if "configuration not found" in str(e):
                 error_msg = "qBittorrent not configured"
                 logger.info(f"{error_msg}, skipping item removal for {file_path}")
-                history.error = (
-                    f"{history.error}; {error_msg}" if history.error else error_msg
-                )
+                self._not_configured.append(error_msg)
                 history.deleted_from_qbit = False
                 return None
             logger.error(f"qBittorrent removal failed: {e}")
@@ -699,16 +701,13 @@ class DeletionPipeline:
                 raise ValueError(f"Unknown media type: {media_type}")
 
         except ValueError as e:
-            # *arr service not configured
             if "configuration not found" in str(e):
                 service_name = "Radarr" if media_type == MediaType.MOVIE else "Sonarr"
                 error_msg = f"{service_name} not configured"
                 logger.info(
                     f"{error_msg}, will delete via qBittorrent and disk cleanup: {file_path}"
                 )
-                history.error = (
-                    f"{history.error}; {error_msg}" if history.error else error_msg
-                )
+                self._not_configured.append(error_msg)
                 history.deleted_from_arr = False
                 return None, None
             logger.error(f"*arr removal failed: {e}")

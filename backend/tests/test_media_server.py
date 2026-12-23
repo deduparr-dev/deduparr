@@ -1,6 +1,7 @@
 """Tests for the media server contract and its two adapters"""
 
 import os
+import threading
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -19,6 +20,9 @@ from app.services.media_server.file_probe import (
 )
 from app.services.media_server.jellyfin_adapter import JellyfinAdapter
 from app.services.media_server.plex_adapter import PlexAdapter
+from app.services.media_server.plex_service import PlexAuthService
+from app.services.setup_service import SetupService
+from app.services.shared.security import pin_cache
 
 
 def test_server_patterns_do_not_discard_titles_containing_extra():
@@ -366,3 +370,57 @@ async def test_plex_adapter_says_when_plex_is_not_configured(test_db):
 
     with pytest.raises(MediaServerError, match="not configured"):
         await PlexAdapter(test_db)._plex()
+
+
+class _Blocking(MagicMock):
+    """A synchronous client: any call made of it on the event loop fails the test."""
+
+    def __call__(self, *args, **kwargs):
+        # A mock's __str__ and __iter__ are mocks too, and ask nothing of a server
+        if threading.current_thread() is threading.main_thread() and not str(
+            self._mock_name
+        ).startswith("__"):
+            pytest.fail("called on the event loop")
+        return super().__call__(*args, **kwargs)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "ask_plex",
+    [
+        lambda db: PlexAdapter(db).test_connection(),
+        lambda db: PlexAdapter(db).get_libraries(),
+        lambda db: PlexAdapter(db).find_duplicate_movies("Movies"),
+        lambda db: PlexAdapter(db).find_duplicate_episodes("Shows"),
+        lambda db: PlexAdapter(db).refresh_item("1"),
+        lambda db: PlexAdapter(db).refresh_path("/media/movies/Movie/Movie.mkv"),
+        lambda db: PlexAdapter(db).refresh_library("Movies"),
+        lambda db: PlexAuthService.initiate_auth(),
+        lambda db: PlexAuthService.check_auth("a-pin"),
+        lambda db: PlexAuthService.get_servers("token"),
+        lambda db: SetupService(db).test_plex_connection("token", "Plex"),
+        lambda db: SetupService(db).get_plex_libraries("token", "Plex"),
+    ],
+)
+async def test_a_slow_plex_never_holds_up_the_api(test_db, monkeypatch, ask_plex):
+    """Docker killed the container when /health did not answer during a deletion."""
+    module = "app.services.media_server.plex_service"
+    server = MagicMock(product="Plex Media Server")
+    server.name = "Plex"
+    account = _Blocking()
+    account.return_value.resources.return_value = [server]
+    monkeypatch.setattr(f"{module}.MyPlexAccount", account)
+    for method in ("get", "post"):
+        monkeypatch.setattr(
+            f"{module}.requests.{method}", _Blocking(return_value=MagicMock())
+        )
+    pin_cache.set("a-pin", {"client_id": "client"})
+    test_db.add_all(
+        [
+            Config(key="plex_auth_token", value="token"),
+            Config(key="plex_server_name", value="Plex"),
+        ]
+    )
+    await test_db.commit()
+
+    await ask_plex(test_db)

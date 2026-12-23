@@ -240,7 +240,10 @@ flowchart TD
     Every -->|Yes| Processed["The set is PROCESSED"]
 ```
 
-Each file goes through these stages, tracked in `DeletionHistory`:
+Each file goes through these stages, tracked in `DeletionHistory`. The app takes
+other requests while it waits for a slow media server. So nothing is left
+uncommitted meanwhile, as SQLite lets nobody else write while a write is open, and
+a change of what to keep is refused until the run is done.
 
 1. `deleted_from_arr`: delete through Radarr/Sonarr, which removes the file
 2. `deleted_from_qbit`: remove the torrent holding the file, with its data -
@@ -283,7 +286,9 @@ dashboard counts deletions the same way (`DeletionHistory.is_complete`).
 ### Plex API (`plexapi`)
 
 - OAuth PIN through plex.tv's `/api/v2/pins` (with `requests`), then `MyPlexAccount`
-- Server connection via `account.resource(name).connect()`
+- Server connection via `account.resource(name).connect()`. It can take half a minute, so
+  a deletion run keeps its connection until it is lost
+- `plexapi` and `requests` are synchronous, so every call goes through `asyncio.to_thread`
 - Logging out revokes the token with `account.signout()`. Only that sign-in ends:
   the account's other tokens keep working
 - Media objects: `Movie`, `Show`, `Episode` with nested `.media[0].parts[0]`

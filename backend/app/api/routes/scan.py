@@ -5,6 +5,7 @@ Scan routes for triggering and managing duplicate detection
 import json
 import logging
 import os
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Dict, List, Optional
 
@@ -18,7 +19,7 @@ from app.api.deps import get_db
 from app.models import DuplicateFile, DuplicateSet, ScoringRule
 from app.services.stats_service import pending_unwanted_files
 from app.models.duplicate import DuplicateStatus, MediaType, encode_inode
-from app.services.deletion.pipeline import DeletionPipeline, deletion_lock
+from app.services.deletion.pipeline import DeletionPipeline, deletion_lock, keep_lock
 from app.services.deletion.scheduled import ScheduledDeletionService
 from app.services.scan.disk_scan import (
     DiskScanConfig,
@@ -296,12 +297,23 @@ def _with_notes(message: str, notes: List[str], dry_run: bool) -> str:
 DELETION_RUNNING = "A deletion is already running"
 
 
+def _refuse_during_a_deletion() -> None:
+    if deletion_lock.locked():
+        raise HTTPException(status_code=409, detail=DELETION_RUNNING)
+
+
 @asynccontextmanager
 async def _one_deletion_at_a_time():
     """Hold the deletion lock, or refuse at once while another deletion has it."""
-    if deletion_lock.locked():
-        raise HTTPException(status_code=409, detail=DELETION_RUNNING)
+    _refuse_during_a_deletion()
     async with deletion_lock:
+        yield
+
+
+async def _before_any_deletion() -> AsyncIterator[None]:
+    """Have a deletion that starts wait for the request, or refuse during one."""
+    async with keep_lock:
+        _refuse_during_a_deletion()
         yield
 
 
@@ -362,11 +374,12 @@ async def delete_duplicate_set(
         DeleteResponse with deletion results
     """
     async with _one_deletion_at_a_time():
-        result = await db.execute(
-            select(DuplicateSet)
-            .options(selectinload(DuplicateSet.files))
-            .where(DuplicateSet.id == set_id)
-        )
+        async with keep_lock:
+            result = await db.execute(
+                select(DuplicateSet)
+                .options(selectinload(DuplicateSet.files))
+                .where(DuplicateSet.id == set_id)
+            )
         duplicate_set = result.scalar_one_or_none()
 
         if not duplicate_set:
@@ -387,8 +400,6 @@ async def delete_duplicate_set(
         outcome = await DeletionPipeline(db, dry_run=delete_request.dry_run).delete_set(
             duplicate_set
         )
-        if not delete_request.dry_run:
-            await db.commit()
 
     message = (
         f"{'[DRY-RUN] Would delete' if delete_request.dry_run else 'Deleted'} "
@@ -475,7 +486,10 @@ class UpdateFileKeepResponse(BaseModel):
     space_to_reclaim: int
 
 
-@router.patch("/duplicates/{set_id}/files/{file_id}")
+@router.patch(
+    "/duplicates/{set_id}/files/{file_id}",
+    dependencies=[Depends(_before_any_deletion)],
+)
 async def update_file_keep_flag(
     set_id: int,
     file_id: int,
@@ -491,6 +505,7 @@ async def update_file_keep_flag(
     Validation:
     - At least one file must remain marked as keep=True
     - Cannot modify files in PROCESSED sets
+    - Refused with a 409 while a deletion runs
     """
     # Fetch the duplicate set with files
     result = await db.execute(

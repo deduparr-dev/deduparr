@@ -89,15 +89,6 @@ app.include_router(stats.router, prefix="/api/stats", tags=["stats"])
 app.include_router(scan.router, prefix="/api/scan", tags=["scan"])
 app.include_router(system.router, prefix="/api", tags=["system"])
 
-# Additional routes will be added as they are implemented
-# from app.api.routes import duplicates, history, stats
-# app.include_router(duplicates.router, prefix="/api/duplicates", tags=["duplicates"])
-# app.include_router(history.router, prefix="/api/history", tags=["history"])
-# app.include_router(stats.router, prefix="/api/stats", tags=["stats"])
-
-# Serve frontend static files (in production)
-# app.mount("/", StaticFiles(directory="frontend/dist", html=True), name="frontend")
-
 
 if __name__ == "__main__":
     import uvicorn

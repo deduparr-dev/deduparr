@@ -15,7 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.api.deps import get_db
-from app.models import DuplicateFile, DuplicateSet, ScoringRule
+from app.models import DuplicateFile, DuplicateSet
 from app.services.stats_service import pending_unwanted_files
 from app.models.duplicate import DuplicateStatus, MediaType, encode_inode
 from app.services.deletion.pipeline import DeletionPipeline, deletion_lock
@@ -32,7 +32,7 @@ from app.services.media_server import (
     get_media_servers,
     save_selected_libraries,
 )
-from app.services.scan.runner import run_scan
+from app.services.scan.runner import get_custom_scoring_rules, run_scan
 from app.services.scan.scoring_engine import ScoringEngine
 
 logger = logging.getLogger(__name__)
@@ -125,21 +125,6 @@ async def get_configured_media_servers(db: AsyncSession) -> List[MediaServer]:
             detail="No media server configured. Complete setup first.",
         )
     return servers
-
-
-async def get_custom_scoring_rules(db: AsyncSession) -> List[dict]:
-    """Get enabled custom scoring rules from database"""
-    result = await db.execute(select(ScoringRule).where(ScoringRule.enabled))
-    rules = result.scalars().all()
-
-    return [
-        {
-            "pattern": rule.pattern,
-            "score_modifier": rule.score_modifier,
-            "enabled": rule.enabled,
-        }
-        for rule in rules
-    ]
 
 
 @router.post("/start", response_model=ScanResponse)

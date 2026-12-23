@@ -104,15 +104,6 @@ async def init_db():
             print("✅ SQLite optimizations applied (WAL mode, caching, mmap)")
 
 
-async def get_db():
-    """Dependency to get database session"""
-    async with AsyncSessionLocal() as session:
-        try:
-            yield session
-        finally:
-            await session.close()
-
-
 def _upgrade_schema() -> None:
     """Run every pending Alembic migration."""
     from alembic import command

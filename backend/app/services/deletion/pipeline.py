@@ -907,10 +907,6 @@ class DeletionPipeline:
         Returns:
             arr_media_id if found in any deletion history, None otherwise
         """
-        from sqlalchemy import select
-        from app.models.duplicate import DuplicateFile
-        from app.models.history import DeletionHistory
-
         try:
             # Find any deletion history from this duplicate set that has arr_media_id
             stmt = (

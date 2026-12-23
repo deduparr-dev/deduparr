@@ -897,16 +897,13 @@ function SettingsContent({
         await configAPI.updateArrQualityProfileSetting(preferArrQualityProfile);
         await configAPI.updateArrFollowKeptCopySetting(arrFollowKeptCopy);
 
-        // Build config object, only including non-empty values
         // Library selections are made on the Scan page, and the Plex token
         // in the setup wizard, so they are left out
         const config: Record<string, string> = {
           plex_server_name: selectedServer,
+          jellyfin_url: jellyfinUrl,
         };
 
-        if (jellyfinUrl) {
-          config.jellyfin_url = jellyfinUrl;
-        }
         // A blank secret means "leave the saved one alone", not "clear it"
         if (jellyfinApiKey) {
           config.jellyfin_api_key = jellyfinApiKey;
@@ -917,7 +914,7 @@ function SettingsContent({
           config.email_notifications_enabled = "true";
           config.notification_email = notificationEmail;
           config.smtp_host = smtpHost;
-          config.smtp_port = smtpPort;
+          config.smtp_port = smtpPort || "587";
           config.smtp_user = smtpUser;
           if (smtpPassword) config.smtp_password = smtpPassword;
         } else {
@@ -937,6 +934,18 @@ function SettingsContent({
           config.qbittorrent_url = qbitUrl;
           config.qbittorrent_username = qbitUsername;
           if (qbitPassword) config.qbittorrent_password = qbitPassword;
+        }
+
+        // An emptied address disconnects its service
+        if (!smtpHost) config.smtp_host = "";
+        if (!radarrUrl) config.radarr_url = "";
+        if (!sonarrUrl) config.sonarr_url = "";
+        if (!qbitUrl) config.qbittorrent_url = "";
+
+        // An empty value removes the stored one. What was empty before is left out:
+        // it may have been set since the form was opened
+        for (const [key, value] of Object.entries(config)) {
+          if (!value && !initialConfig[key as keyof typeof initialConfig]) delete config[key];
         }
 
         await setupAPI.saveConfig(config);

@@ -10,7 +10,7 @@ from sqlalchemy import select
 
 from app.services.media_server import MediaServerType
 from app.services.setup_service import SetupService
-from app.models.config import Config
+from app.models import Config, DuplicateSet
 from tests.conftest import encrypt_test_password
 
 
@@ -269,6 +269,47 @@ async def test_save_configuration_new_keys(test_db):
     config = result.scalar_one_or_none()
     assert config is not None
     assert config.value == "my_server"  # Not encrypted
+
+
+LOGINS = {
+    "jellyfin_url": {"jellyfin_api_key"},
+    "radarr_url": {"radarr_api_key"},
+    "sonarr_url": {"sonarr_api_key"},
+    "qbittorrent_url": {"qbittorrent_username", "qbittorrent_password"},
+    "smtp_host": {"smtp_user", "smtp_password"},
+}
+
+
+@pytest.mark.parametrize("address", LOGINS)
+@pytest.mark.asyncio
+async def test_an_emptied_address_disconnects_its_service(
+    test_db, create_duplicate_set, address
+):
+    """It was skipped, so Settings said "saved" and the service stayed in use"""
+    login = LOGINS[address]
+    connected = {"plex_auth_token", *LOGINS}.union(*LOGINS.values())
+    setup_service = SetupService(test_db)
+    await setup_service.save_configuration(dict.fromkeys(connected, "old"))
+    await create_duplicate_set(item_id="a", media_server="jellyfin")
+
+    await setup_service.save_configuration({address: "", **dict.fromkeys(login, "new")})
+
+    keys = (await test_db.execute(select(Config.key))).scalars().all()
+    assert set(keys) == connected - {address, *login}
+    # Jellyfin cannot report on its pending sets once it is gone
+    servers = (await test_db.execute(select(DuplicateSet.media_server))).scalars().all()
+    assert servers == ([] if address == "jellyfin_url" else ["jellyfin"])
+
+
+@pytest.mark.asyncio
+async def test_an_emptied_setting_goes_but_a_blank_secret_is_kept(test_db):
+    setup_service = SetupService(test_db)
+    await setup_service.save_configuration({"smtp_user": "me", "smtp_password": "x"})
+
+    await setup_service.save_configuration({"smtp_user": "", "smtp_password": ""})
+
+    keys = (await test_db.execute(select(Config.key))).scalars().all()
+    assert keys == ["smtp_password"]
 
 
 @pytest.mark.asyncio

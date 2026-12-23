@@ -77,8 +77,8 @@ server SDK, except the setup wizard, which lists Plex libraries through
 no separate "which server" setting to drift out of step. Duplicate sets are
 keyed on `(media_server, item_id)`: the same title on both servers stays two
 sets, and one server's scan never discards the other's findings. A server's
-pending sets go once it is no longer set up: at a Plex logout, or at the next
-scan.
+pending sets go once it is no longer set up: at a Plex logout, when Jellyfin's
+URL is emptied, or at the next scan.
 
 Authentication is deliberately outside the protocol, because the two differ:
 
@@ -136,7 +136,7 @@ sequenceDiagram
 `PlexService` reads the token back on demand to connect to Plex servers.
 
 **Security Features:**
-- **Encrypted secrets**: tokens, API keys and passwords are stored encrypted with Fernet (`cryptography`), under a key derived from the key file; startup converts older signed or plain values. The API returns a set secret only as `SECRET_MASK`, and sending the mask or a blank back keeps the stored one. A connection test sends a stored secret only to the server stored with it
+- **Encrypted secrets**: tokens, API keys and passwords are stored encrypted with Fernet (`cryptography`), under a key derived from the key file; startup converts older signed or plain values. The API returns a set secret only as `SECRET_MASK`, and sending the mask or a blank back keeps the stored one, until its service is disconnected by emptying the URL. A connection test sends a stored secret only to the server stored with it
 - **File-based key**: stored in `/app/data/.encryption_key` (separate from database). Losing it loses the secrets, which are then entered again
 - **No CORS**: the frontend is same-origin, so another site in the browser cannot call the API; there is still no login
 - **Secure Logging**: secrets are never logged, not even in part; a logging filter masks known patterns

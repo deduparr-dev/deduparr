@@ -139,7 +139,7 @@ A test records approved behaviour and guards it. What earns one: a data-safety g
    - Access refs directly: `function MyInput({ ref, ...props }: Props) { return <input ref={ref} {...props} /> }`
    - Ref cleanup: Return cleanup function from ref callbacks
    - Example: `ref={(node) => { /* setup */; return () => { /* cleanup */ }; }}`
-   - **All UI components updated**: Input, Button, Label, Checkbox, Card, Toast, Tooltip now use this pattern
+   - **All UI components updated**: Input, Button, Label, Checkbox, Card, Toast now use this pattern
 
 4. **Loading States with `useTransition`**:
    - **Use `useTransition`** instead of manual loading state management

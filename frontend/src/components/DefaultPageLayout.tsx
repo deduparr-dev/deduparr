@@ -1,3 +1,4 @@
+import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { ReactNode } from "react";
 
@@ -27,6 +28,25 @@ interface PageContainerProps {
 
 export function PageContainer({ children }: PageContainerProps) {
   return <div className="space-y-6 md:space-y-8 animate-fade-in">{children}</div>;
+}
+
+interface PagePlaceholderProps {
+  isPending: boolean;
+}
+
+/** In place of a page without its data: still loading, or it could not be loaded */
+export function PagePlaceholder({ isPending }: PagePlaceholderProps) {
+  return (
+    <div
+      data-testid="page-placeholder"
+      className="flex flex-col items-center justify-center gap-4 h-96"
+    >
+      <p className="text-muted-foreground">
+        {isPending ? "Loading..." : "This page could not be loaded."}
+      </p>
+      {!isPending && <Button onClick={() => window.location.reload()}>Try Again</Button>}
+    </div>
+  );
 }
 
 interface StatsGridProps {

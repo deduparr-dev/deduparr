@@ -1,6 +1,11 @@
 import { useQuery } from "@tanstack/react-query";
 import { systemAPI } from "@/services/api";
-import { PageContainer, PageHeader, ContentGrid } from "@/components/DefaultPageLayout";
+import {
+  PageContainer,
+  PageHeader,
+  PagePlaceholder,
+  ContentGrid,
+} from "@/components/DefaultPageLayout";
 import { Card } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -93,12 +98,8 @@ export default function System() {
 
   const isPending = versionPending || systemPending || appPending || logsPending;
 
-  if (isPending && !versionInfo && !systemInfo) {
-    return (
-      <div className="flex items-center justify-center h-96">
-        <div className="text-muted-foreground">Loading system information...</div>
-      </div>
-    );
+  if (!versionInfo && !systemInfo && !appInfo && !logsData) {
+    return <PagePlaceholder isPending={isPending} />;
   }
 
   return (

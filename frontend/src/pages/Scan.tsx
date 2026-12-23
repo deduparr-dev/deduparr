@@ -31,6 +31,7 @@ import {
   type MediaLibrary,
 } from "@/services/api";
 import { toast } from "@/components/ui/use-toast";
+import { PagePlaceholder } from "@/components/DefaultPageLayout";
 
 const SHOWN_ERRORS = 3;
 const SETS_PER_PAGE = 100;
@@ -363,7 +364,7 @@ function DuplicateSetCard({
 export default function Scan() {
   // The stored selection until the user changes it here
   const [pickedLibraries, setPickedLibraries] = useState<LibrarySelection | null>(null);
-  const { data: config } = useQuery({
+  const { data: config, isPending: configPending } = useQuery({
     queryKey: ["config"],
     queryFn: () => configAPI.getAll(),
   });
@@ -401,7 +402,7 @@ export default function Scan() {
   });
 
   // Fetch scan status with caching
-  const { data: scanStatus } = useQuery({
+  const { data: scanStatus, isPending: statusPending } = useQuery({
     queryKey: ["scanStatus"],
     queryFn: () => scanAPI.getScanStatus(),
     staleTime: 30 * 1000, // Cache for 30 seconds (updates more frequently)
@@ -411,6 +412,7 @@ export default function Scan() {
   // Fetch duplicates a page at a time, each page starting where the last ended
   const {
     data: duplicatePages,
+    isPending: duplicatesPending,
     hasNextPage,
     fetchNextPage,
     isFetchingNextPage,
@@ -582,11 +584,6 @@ export default function Scan() {
   // One deletion at a time: a set's own and Delete All each block the other
   const isDeletingAny = deleteMutation.isPending || deleteAllMutation.isPending;
 
-  // Delete All covers every pending set, not only the pages loaded
-  const setsToDelete = scanStatus?.sets_to_delete ?? 0;
-  const pendingFilesToDelete = scanStatus?.pending_files_to_delete ?? 0;
-  const pendingSpace = scanStatus?.total_space_reclaimable ?? 0;
-
   // Dev-only: Direct disk scan mutation
   const devScanMutation = useMutation({
     mutationFn: () => scanAPI.devDiskScan(),
@@ -610,6 +607,16 @@ export default function Scan() {
 
   const isDev = import.meta.env.DEV;
 
+  // Without the stored selection, a scan would store an empty one
+  if (!config || !scanStatus || !duplicatePages) {
+    return <PagePlaceholder isPending={configPending || statusPending || duplicatesPending} />;
+  }
+
+  // Delete All covers every pending set, not only the pages loaded
+  const setsToDelete = scanStatus.sets_to_delete;
+  const pendingFilesToDelete = scanStatus.pending_files_to_delete;
+  const pendingSpace = scanStatus.total_space_reclaimable;
+
   return (
     <div className="space-y-6 md:space-y-8 animate-fade-in">
       {/* Header */}
@@ -630,7 +637,7 @@ export default function Scan() {
               className="text-2xl md:text-3xl font-bold text-foreground"
               data-testid="duplicate-items"
             >
-              {scanStatus?.pending_sets ?? 0}
+              {scanStatus.pending_sets}
             </div>
           </div>
           <div>
@@ -642,7 +649,7 @@ export default function Scan() {
           <div>
             <div className="text-xs md:text-sm text-muted-foreground mb-1">Space Reclaimable</div>
             <div className="text-2xl md:text-3xl font-bold text-primary">
-              {formatBytes(scanStatus?.total_space_reclaimable ?? 0)}
+              {formatBytes(pendingSpace)}
             </div>
           </div>
         </div>

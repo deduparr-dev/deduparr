@@ -85,6 +85,7 @@ export default function Dashboard() {
 ## Component Checklist
 
 When creating a new page:
+- [ ] Return `PagePlaceholder` until its data is there
 - [ ] Wrap in `PageContainer`
 - [ ] Add `PageHeader` with title
 - [ ] Use `StatsGrid` for metrics

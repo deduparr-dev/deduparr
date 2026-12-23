@@ -32,7 +32,7 @@ function deletionBadge(isComplete: boolean, hasError: boolean): DeletionBadge {
   if (hasError) {
     return {
       variant: "outline",
-      className: "border-warning-border bg-warning-light text-warning-foreground",
+      className: "border-warning-border bg-warning-light",
       text: "Partial",
     };
   }
@@ -134,7 +134,7 @@ export default function Dashboard() {
               <div
                 key={activity.id}
                 data-testid={`activity-${activity.id}`}
-                className="flex flex-col sm:flex-row sm:items-start sm:justify-between p-3 md:p-4 rounded-lg border bg-card hover:bg-accent/50 transition-colors gap-2"
+                className="flex flex-col sm:flex-row sm:items-start sm:justify-between p-3 md:p-4 rounded-lg border bg-card gap-2"
               >
                 <div className="flex-1 min-w-0">
                   <div className="font-medium text-sm md:text-base break-words">
@@ -168,7 +168,7 @@ export default function Dashboard() {
               return (
                 <div
                   key={deletion.id}
-                  className="flex flex-col sm:flex-row sm:items-start sm:justify-between p-3 md:p-4 rounded-lg border bg-card hover:bg-accent/50 transition-colors gap-2"
+                  className="flex flex-col sm:flex-row sm:items-start sm:justify-between p-3 md:p-4 rounded-lg border bg-card gap-2"
                 >
                   <div className="flex-1 min-w-0">
                     <div

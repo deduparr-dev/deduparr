@@ -411,7 +411,7 @@ export default function SetupWizard() {
   }
 
   return (
-    <div className="min-h-screen bg-gradient-to-br from-muted/30 to-muted/50 py-6 md:py-12 px-4">
+    <div className="min-h-screen py-6 md:py-12 px-4">
       <div className="max-w-4xl mx-auto">
         <ProgressIndicator currentStep={currentStep} choice={choice} />
 
@@ -424,7 +424,7 @@ export default function SetupWizard() {
           </Card>
         )}
 
-        <Card className="p-4 md:p-8 animate-fade-in">
+        <Card className="p-4 md:p-8">
           {/* Welcome Step */}
           {currentStep === "welcome" && (
             <div className="text-center max-w-2xl mx-auto space-y-4 md:space-y-6">

@@ -287,7 +287,7 @@ export default function System() {
               href="https://github.com/deduparr-dev/deduparr"
               target="_blank"
               rel="noopener noreferrer"
-              className="flex items-center justify-between hover:text-primary transition-colors"
+              className="flex items-center justify-between hover:underline"
             >
               <span className="text-muted-foreground">GitHub Repository</span>
               <ExternalLink className="w-4 h-4" />
@@ -296,7 +296,7 @@ export default function System() {
               href="https://github.com/deduparr-dev/deduparr/issues/new"
               target="_blank"
               rel="noopener noreferrer"
-              className="flex items-center justify-between hover:text-primary transition-colors"
+              className="flex items-center justify-between hover:underline"
             >
               <span className="text-muted-foreground">Report Issue</span>
               <ExternalLink className="w-4 h-4" />
@@ -305,7 +305,7 @@ export default function System() {
               href="https://github.com/deduparr-dev/deduparr/blob/main/README.md"
               target="_blank"
               rel="noopener noreferrer"
-              className="flex items-center justify-between hover:text-primary transition-colors"
+              className="flex items-center justify-between hover:underline"
             >
               <span className="text-muted-foreground">Documentation</span>
               <ExternalLink className="w-4 h-4" />

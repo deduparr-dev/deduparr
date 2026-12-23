@@ -1,4 +1,4 @@
-import { expect, test, type Page, type Route } from "@playwright/test";
+import { expect, test, type Page, type Request, type Route } from "@playwright/test";
 
 import {
   ARR_API_KEY,
@@ -220,6 +220,21 @@ async function signInToPlex(page: Page) {
   );
 }
 
+/** Hold the next request to a URL until the function this returns is called. */
+async function hold(page: Page, url: string) {
+  let release = () => {};
+  const released = new Promise<void>((resolve) => (release = resolve));
+  await page.route(
+    url,
+    async (route) => {
+      await released;
+      await route.fallback();
+    },
+    { times: 1 }
+  );
+  return release;
+}
+
 test.describe("setup wizard Plex steps", () => {
   test.beforeEach(async ({ page, request }) => {
     await markUnconfigured(request);
@@ -256,6 +271,110 @@ test.describe("setup wizard Plex steps", () => {
 
     await chooser.selectOption("Office");
     await expect(test).toBeEnabled();
+  });
+
+  test("a sign-in that fails can be left or tried again", async ({ page }) => {
+    const back = page.getByRole("button", { name: "Back" });
+    const again = page.getByRole("button", { name: "Try Again" });
+    await page.route(
+      "**/api/setup/plex/servers",
+      (route) => route.fulfill({ json: { servers: [] } }),
+      { times: 2 }
+    );
+    await page.locator("#choose-plex").check();
+    let start = await hold(page, "**/api/setup/plex/auth/initiate");
+    await page.getByTestId("server-choice-continue").click();
+    await expect(back).toBeDisabled();
+    await expect(page.locator("#choose-plex")).toBeDisabled();
+    await expect(page.locator("#choose-jellyfin")).toBeDisabled();
+    start();
+    await expect(page.getByText("No Plex servers found for your account")).toBeVisible();
+    await back.click();
+    await page.getByRole("button", { name: "Get Started" }).click();
+    await page.getByTestId("server-choice-continue").click();
+
+    start = await hold(page, "**/api/setup/plex/auth/initiate");
+    await again.click();
+    await expect(again).toBeDisabled();
+    await expect(back).toBeDisabled();
+    start();
+
+    await expect(page.getByText("Plex Movies")).toBeVisible();
+  });
+
+  test("a sign-in whose popup is blocked can be opened from the page", async ({ page }) => {
+    await page.evaluate(() => (window.open = () => null));
+    await page.route("**/api/setup/plex/auth/initiate", (route) =>
+      route.fulfill({ json: { pin_id: "1", auth_url: "about:blank#sign-in" } })
+    );
+    const signIn = await hold(page, "**/api/setup/plex/auth/check/1");
+    const list = await hold(page, "**/api/setup/plex/servers");
+    await page.locator("#choose-plex").check();
+    await page.getByTestId("server-choice-continue").click();
+
+    const opened = page.waitForEvent("popup");
+    await page.getByRole("link", { name: /Plex sign-in/ }).click();
+    await expect(await opened).toHaveURL("about:blank#sign-in");
+    await expect(page.getByRole("button", { name: "Try Again" })).toHaveCount(0);
+
+    signIn();
+    await expect(page.getByText("Loading your Plex servers...")).toHaveCount(1);
+    await expect(page.getByText(/popup window/)).toHaveCount(0);
+    list();
+    await expect(page.getByText("Plex Movies")).toBeVisible();
+  });
+
+  for (const [late, request, fails] of [
+    ["answer", "auth/check/1", false],
+    ["server list", "servers", false],
+    ["failure", "servers", true],
+  ] as const) {
+    test(`a cancelled sign-in does nothing with a late ${late}`, async ({ page }) => {
+      const url = `**/api/setup/plex/${request}`;
+      if (fails) await page.route(url, (route) => route.abort());
+      const complete = await hold(page, url);
+      let last: Request | undefined;
+      page.on("request", (sent) => (last = sent.url().includes("/setup/plex/") ? sent : last));
+      const asked = page.waitForRequest(url);
+      await page.locator("#choose-plex").check();
+      await page.getByTestId("server-choice-continue").click();
+      const answered = page.waitForEvent(fails ? "requestfailed" : "requestfinished", {
+        predicate: async (ended) => ended === (await asked),
+      });
+      await asked;
+      await page.getByRole("button", { name: "Cancel" }).click();
+      complete();
+      await answered;
+      // What the page made of it would be there before this is answered
+      await page.evaluate(() => fetch("/api/setup/status"));
+      expect(last).toBe(await asked);
+      await expect(page.getByText("Failed to fetch Plex servers")).toHaveCount(0);
+
+      await page.getByRole("button", { name: "Get Started" }).click();
+      await page.locator("#choose-plex").uncheck();
+      await page.locator("#choose-jellyfin").check();
+      await page.getByTestId("server-choice-continue").click();
+      await expect(page.getByRole("heading", { name: /connect jellyfin/i })).toBeVisible();
+    });
+  }
+
+  test("a cancelled sign-in is not asked about again", async ({ page }) => {
+    await page.clock.install();
+    let checks = 0;
+    await page.route("**/api/setup/plex/auth/check/1", (route) => {
+      checks++;
+      return route.fulfill({ json: { success: false } });
+    });
+    await page.locator("#choose-plex").check();
+    const answer = page.waitForResponse("**/api/setup/plex/auth/check/1");
+    await page.getByTestId("server-choice-continue").click();
+    await answer;
+    await page.getByRole("button", { name: "Cancel" }).click();
+
+    await page.clock.runFor(10_000);
+    // A request sent by then would be answered before this one
+    await page.evaluate(() => fetch("/api/setup/status"));
+    expect(checks).toBe(1);
   });
 
   test("with Jellyfin chosen too, it is set up after signing in to Plex", async ({ page }) => {

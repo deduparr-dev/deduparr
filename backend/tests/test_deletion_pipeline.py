@@ -1387,3 +1387,21 @@ async def test_arr_stage_deletes_a_tracked_file_when_the_kept_copy_can_be_adopte
 
     pipeline.radarr_service.delete_movie_file.assert_awaited_once_with(3, 30)
     assert history.deleted_from_arr is True
+
+
+@pytest.mark.asyncio
+async def test_a_dry_run_reports_why_the_deletion_would_be_refused(
+    test_db, create_duplicate_set, create_duplicate_file
+):
+    """It said the unsaved history "is not persisted" instead of the reason."""
+    pipeline, unwanted, _ = await _tracked_movie_with_kept_copy(
+        test_db,
+        create_duplicate_set,
+        create_duplicate_file,
+        "/movies/Film 2020/Film.mkv",
+        follow="false",
+    )
+    pipeline.dry_run = True
+
+    with pytest.raises(ValueError, match="in another folder"):
+        await pipeline.delete_file(unwanted.id)

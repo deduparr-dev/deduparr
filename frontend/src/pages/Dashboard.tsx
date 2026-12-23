@@ -58,10 +58,10 @@ export default function Dashboard() {
     staleTime: 10 * 60 * 1000, // Cache for 10 minutes
   });
 
-  // Fetch recent activity (get all for accurate counts) with 10-minute cache
+  // Fetch recent activity with 10-minute cache
   const { data: activities = [], isPending: activitiesPending } = useQuery({
     queryKey: ["recentActivity"],
-    queryFn: () => statsAPI.getRecentActivity(1000), // Fetch all activities for stats
+    queryFn: () => statsAPI.getRecentActivity(1000),
     staleTime: 10 * 60 * 1000, // Cache for 10 minutes
   });
 
@@ -88,8 +88,6 @@ export default function Dashboard() {
     );
   }
 
-  const pending = activities.filter((a) => a.status === "pending");
-
   return (
     <PageContainer>
       {/* Header */}
@@ -99,13 +97,13 @@ export default function Dashboard() {
       <StatsGrid columns={4}>
         <StatCard
           title="Movies"
-          value={pending.filter((a) => a.media_type === "movie").length}
+          value={stats.pending_movies}
           subtitle="Duplicate movie sets"
           icon={Film}
         />
         <StatCard
           title="TV Shows"
-          value={pending.filter((a) => a.media_type === "episode").length}
+          value={stats.pending_episodes}
           subtitle="Duplicate episode sets"
           icon={Tv}
         />

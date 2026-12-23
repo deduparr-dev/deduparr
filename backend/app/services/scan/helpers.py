@@ -72,6 +72,7 @@ async def rank_files(
         arr_qualities = await arr_ranker.evaluate(
             media_type, [m.file_path for m in files_metadata]
         )
+        ranked = rank_by_arr_quality(ranked, arr_qualities)
     except ArrQualityUnavailable as e:
         logger_inst.warning(
             f"'{title}': *arr quality profile unavailable ({e}), "
@@ -79,7 +80,6 @@ async def rank_files(
         )
         return ranked, {}
 
-    ranked = rank_by_arr_quality(ranked, arr_qualities)
     for metadata, score, keep in ranked:
         quality = arr_qualities[metadata.file_path]
         logger_inst.info(

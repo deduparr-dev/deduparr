@@ -12,12 +12,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models import Config
-from app.services.scan.disk_scan import (
-    DiskScanConfig,
-    DiskScanService,
-    DuplicateDetectionStrategy,
-    HardlinkHandling,
-)
+from app.services.scan.disk_scan import DiskScanService
 from app.services.media_server import DuplicateGroup, MediaServer
 
 logger = logging.getLogger(__name__)
@@ -35,14 +30,7 @@ class ScanOrchestrator:
     def __init__(self, media_server: MediaServer, db: AsyncSession):
         self.media_server = media_server
         self.db = db
-        self.disk_scan_service = DiskScanService(
-            config=DiskScanConfig(
-                strategy=DuplicateDetectionStrategy.NAME_AND_SIMILAR_SIZE,
-                size_threshold_percent=5.0,
-                hardlink_handling=HardlinkHandling.EXCLUDE,
-                enable_checksum=False,  # too slow to run by default
-            )
-        )
+        self.disk_scan_service = DiskScanService(size_threshold_percent=5.0)
 
     async def scan_movies(self, library_name: str) -> List[DuplicateGroup]:
         """Duplicate movies in a library."""

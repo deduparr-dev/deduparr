@@ -13,7 +13,11 @@ from app.core.config import settings
 from app.core.database import AsyncSessionLocal, init_db
 from app.api.routes import config, setup, scoring, stats, scan, system
 from app.services.scheduler import get_scheduler, load_schedule
-from app.services.shared.security import SensitiveDataFilter, secure_stored_secrets
+from app.services.shared.security import (
+    SensitiveDataFilter,
+    get_or_create_key_file,
+    secure_stored_secrets,
+)
 from app.services.system_service import SystemService
 
 # Configure logging based on environment variable
@@ -43,6 +47,8 @@ logger = logging.getLogger(__name__)
 async def lifespan(app: FastAPI):
     """Lifespan context manager for startup and shutdown events"""
     # Startup
+    # First, as no secret can be stored without a key that is kept
+    get_or_create_key_file()
     await init_db()
     async with AsyncSessionLocal() as db:
         await secure_stored_secrets(db)

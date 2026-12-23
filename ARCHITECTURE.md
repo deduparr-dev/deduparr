@@ -137,7 +137,7 @@ sequenceDiagram
 
 **Security Features:**
 - **Encrypted secrets**: tokens, API keys and passwords are stored encrypted with Fernet (`cryptography`), under a key derived from the key file; startup converts older signed or plain values. The API returns a set secret only as `SECRET_MASK`, and sending the mask or a blank back keeps the stored one. A connection test sends a stored secret only to the server stored with it
-- **File-based key**: stored in `/app/data/.encryption_key` (separate from database). Losing it loses the secrets, which are then entered again
+- **File-based key**: stored in `/app/data/.encryption_key` (separate from database). Losing it loses the secrets, which are then entered again. Deduparr does not start when it can neither read nor create it
 - **No CORS**: the frontend is same-origin, so another site in the browser cannot call the API; there is still no login
 - **Secure Logging**: secrets are never logged, not even in part; a logging filter masks known patterns
 

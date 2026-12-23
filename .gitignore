@@ -68,7 +68,8 @@ test-output.css
 .env.*.local
 *.env
 
-# Database
+# Database and encryption key
+.encryption_key
 *.db
 *.sqlite
 *.sqlite3

@@ -12,6 +12,7 @@ https://www.trendmicro.com/en_us/research/25/i/npm-supply-chain-attack.html
 3. **Integrity Checking**: Package integrity verified via checksums
 4. **Version Pinning**: New dependencies are saved with exact versions (`save-exact=true`), and `package-lock.json` pins every installed version
 5. **Regular Audits**: `npm audit` is recommended before releases.
+6. **No Install Scripts**: `.npmrc` sets `ignore-scripts=true`, so a package runs no code of its own while it is installed
 
 ### Running Security Checks
 

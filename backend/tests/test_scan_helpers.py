@@ -796,3 +796,37 @@ async def test_verify_set_space_to_reclaim_ignores_removed_files(test_db):
 
     assert {f.file_path for f in dup_set.files} == {best.file_path, mid.file_path}
     assert dup_set.space_to_reclaim == mid.file_size
+
+
+@pytest.mark.asyncio
+async def test_a_file_replaced_under_its_name_is_ranked_by_what_it_is_now(
+    test_db: AsyncSession,
+) -> None:
+    """A 4K copy transcoded to 720p was still kept, and the 1080p one deleted."""
+    other = MediaMetadata("/movies/other.mkv", 2 * 2**30, "1080p", inode=1)
+    before = MediaMetadata(
+        "/movies/best.mkv", 4 * 2**30, "2160p", inode=2, is_hardlink=True
+    )
+    now = MediaMetadata(before.file_path, 2**30, "720p", inode=3)
+    dup_set = await _create_movie_set(test_db, [before, other])
+    files = {file.file_path: file for file in dup_set.files}
+    assert files[before.file_path].keep
+    engine, log = ScoringEngine(), logging.getLogger("test")
+
+    await verify_and_update_existing_set(
+        test_db, dup_set, [now, other], engine, [], log
+    )
+
+    replaced = files[now.file_path]
+    assert files[other.file_path].keep and not replaced.keep
+    assert replaced.score == engine.calculate_score(now)
+    assert replaced.file_size == dup_set.space_to_reclaim == now.file_size
+    assert (replaced.inode, replaced.is_hardlink) == ("3", False)
+    assert json.loads(replaced.file_metadata)["resolution"] == "720p"
+
+    # The next scan finds nothing new, and leaves what the user chose since
+    replaced.keep, files[other.file_path].keep = True, False
+    await verify_and_update_existing_set(
+        test_db, dup_set, [now, other], engine, [], log
+    )
+    assert replaced.keep and not files[other.file_path].keep

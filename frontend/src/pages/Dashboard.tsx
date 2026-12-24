@@ -6,6 +6,7 @@ import { statsAPI } from "@/services/api";
 import {
   PageContainer,
   PageHeader,
+  PagePlaceholder,
   StatsGrid,
   StatCard,
   ContentGrid,
@@ -72,21 +73,8 @@ export default function Dashboard() {
     staleTime: 10 * 60 * 1000, // Cache for 10 minutes
   });
 
-  if (statsPending || activitiesPending || deletionsPending) {
-    return (
-      <div className="flex items-center justify-center h-96">
-        <div className="text-muted-foreground">Loading dashboard...</div>
-      </div>
-    );
-  }
-
-  if (!stats) {
-    return (
-      <div className="flex items-center justify-center h-96">
-        <div className="text-muted-foreground">No data available</div>
-      </div>
-    );
-  }
+  const isPending = statsPending || activitiesPending || deletionsPending;
+  if (isPending || !stats) return <PagePlaceholder isPending={isPending} />;
 
   const pending = activities.filter((a) => a.status === "pending");
 

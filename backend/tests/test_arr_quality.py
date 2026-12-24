@@ -20,6 +20,7 @@ from app.services.arr.client import (
     RadarrClient,
     SonarrClient,
 )
+from app.services.arr.radarr_service import RadarrService
 from app.services.arr.quality import (
     PREFER_ARR_QUALITY_PROFILE_KEY,
     ArrQuality,
@@ -366,6 +367,114 @@ async def test_evaluate_unavailable_when_media_not_matched(test_db):
     with patch.object(ranker.radarr_service, "_get_client", return_value=client):
         with pytest.raises(ArrQualityUnavailable, match="no matching item in Radarr"):
             await ranker.evaluate(MediaType.MOVIE, ["/elsewhere/x.mkv"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "media_type, client_class, items, parsed_info, key",
+    [
+        (
+            MediaType.MOVIE,
+            RadarrClient,
+            "movie",
+            "parsedMovieInfo",
+            "radarr_reference_quality_profile",
+        ),
+        (
+            MediaType.EPISODE,
+            SonarrClient,
+            "series",
+            "parsedEpisodeInfo",
+            "sonarr_reference_quality_profile",
+        ),
+    ],
+)
+async def test_the_chosen_profile_ranks_only_untracked_titles(
+    test_db, media_type, client_class, items, parsed_info, key
+):
+    """/parse scores a name by the profile of the item it matches, or gives 0"""
+    tracked_profile = {**PROFILE, "items": PROFILE["items"][::-1], "name": "Any"}
+    answers = {
+        f"/api/v3/{items}": [
+            {"id": 42, "path": "/library/Tracked", "qualityProfileId": 4}
+        ],
+        "/api/v3/moviefile": [],
+        "/api/v3/episodefile": [],
+        "/api/v3/qualityprofile/4": tracked_profile,
+        "/api/v3/qualityprofile": [
+            tracked_profile,
+            {**PROFILE, "id": 5, "name": "Chosen"},
+        ],
+        "/api/v3/parse": {
+            parsed_info: {"quality": {"quality": {"id": 3, "name": "WEBDL-1080p"}}},
+            "customFormats": [{"id": 1, "name": "HDR"}],
+            "customFormatScore": 0,
+        },
+    }
+
+    asked = []
+
+    def answer(request):
+        asked.append(request.url.path)
+        return httpx.Response(200, json=answers[request.url.path])
+
+    async def get_client(_media_type):
+        client = client_class(base_url="http://arr", api_key="key")
+        client._client = httpx.AsyncClient(
+            base_url="http://arr/api/v3", transport=httpx.MockTransport(answer)
+        )
+        return client
+
+    async def evaluate(*folders):
+        """The rank and custom format score of a file in each folder, or why not"""
+        ranker = ArrQualityRanker(test_db)
+        asked.clear()
+        results = []
+        with patch.object(ranker, "_get_client", side_effect=get_client):
+            for folder in folders:
+                path = f"/library/{folder}/a.mkv"
+                try:
+                    quality = (await ranker.evaluate(media_type, [path]))[path]
+                    results.append((quality.quality_rank, quality.custom_format_score))
+                except ArrQualityUnavailable as e:
+                    results.append(str(e))
+        return results, asked.count("/api/v3/qualityprofile")
+
+    arr_name = client_class.__name__.removesuffix("Client")
+    assert await evaluate("Untracked") == ([f"no matching item in {arr_name}"], 0)
+
+    config = Config(key=key, value="Chosen")
+    test_db.add(config)
+    await test_db.commit()
+    ranks = await evaluate("Untracked", "Tracked", "Also Untracked")
+    assert ranks == ([(0, 500), (3, 0), (0, 500)], 1)
+
+    config.value = "Renamed"
+    await test_db.commit()
+    gone = f"no profile 'Renamed' in {arr_name}"
+    assert await evaluate("Untracked", "Also Untracked") == ([gone, gone], 1)
+
+
+@pytest.mark.asyncio
+async def test_the_profiles_of_an_arr_that_cannot_list_them(test_db):
+    def refuse(request):
+        raise httpx.ConnectError("refused")
+
+    radarr = RadarrClient(base_url="http://radarr", api_key="key")
+    radarr._client = httpx.AsyncClient(
+        base_url="http://radarr/api/v3", transport=httpx.MockTransport(refuse)
+    )
+    url = "/api/config/arr-quality-profile/radarr/profiles"
+    async with AsyncClient(
+        transport=ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        not_saved = await client.get(url)
+        with patch.object(RadarrService, "_get_client", return_value=radarr):
+            silent = await client.get(url)
+
+    assert (not_saved.status_code, silent.status_code) == (400, 400)
+    assert "Radarr configuration not found" in not_saved.json()["detail"]
+    assert "Failed to connect" in silent.json()["detail"]
 
 
 @pytest.mark.asyncio

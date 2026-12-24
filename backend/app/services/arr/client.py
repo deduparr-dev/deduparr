@@ -85,6 +85,7 @@ class FormatItem(TypedDict, total=False):
 
 
 class QualityProfile(TypedDict, total=False):
+    name: str
     items: List[ProfileItem]
     formatItems: List[FormatItem]
 
@@ -334,6 +335,14 @@ class ArrClient:
         endpoint = f"/qualityprofile/{profile_id}"
         return cast(
             QualityProfile, _as_object(await self._request("GET", endpoint), endpoint)
+        )
+
+    async def get_quality_profiles(self) -> List[QualityProfile]:
+        """Every quality profile"""
+        endpoint = "/qualityprofile"
+        return cast(
+            List[QualityProfile],
+            _as_list(await self._request("GET", endpoint), endpoint),
         )
 
     async def _parse_file(self, file_path: str, parsed_info: str) -> ArrFile:

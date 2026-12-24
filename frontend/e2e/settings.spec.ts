@@ -184,6 +184,70 @@ test.describe("settings connection tests", () => {
   });
 });
 
+test.describe("the quality profile for titles an *arr does not track", () => {
+  test.beforeEach(async ({ request }) => {
+    await markConfigured(request);
+    await markServicesConfigured(request);
+    await setConfig(request, "prefer_arr_quality_profile", "true");
+  });
+
+  test.afterEach(async ({ request }) => {
+    await markServicesUnconfigured(request);
+    await setConfig(request, "prefer_arr_quality_profile", "false");
+    await deleteConfig(request, "radarr_reference_quality_profile");
+  });
+
+  test("is saved, and can be cleared", async ({ page, request }) => {
+    const savedProfile = async () => (await getConfig(request)).radarr_reference_quality_profile;
+    const save = page.getByRole("button", { name: "Save Configuration" });
+    const profile = page.getByLabel("Quality profile for movies Radarr does not track");
+    const choices = ["None, use Deduparr's score", "Any"];
+    await gotoApp(page, "/settings");
+
+    await expect(profile.getByRole("option")).toHaveText(choices);
+    await expect(profile).toHaveValue("");
+    await expect(page.getByText(/^There is no profile/)).toHaveCount(0);
+    await profile.selectOption("Any");
+    await save.click();
+    await expect.poll(savedProfile, { timeout: 10_000 }).toBe("Any");
+    await expect(profile.getByRole("option")).toHaveText(choices);
+
+    // Still there, and still to be cleared, while Radarr does not answer
+    await setConfig(request, "radarr_url", "http://127.0.0.1:9");
+    await gotoApp(page, "/settings");
+    await expect(page.getByText(/^Failed to connect to/)).toBeVisible();
+    await expect(profile).toHaveValue("Any");
+    await profile.selectOption("");
+    await save.click();
+    await expect.poll(savedProfile, { timeout: 10_000 }).toBe("");
+  });
+
+  test("is said to be gone when Radarr no longer has it", async ({ page, request }) => {
+    await setConfig(request, "radarr_reference_quality_profile", "Renamed");
+    await gotoApp(page, "/settings");
+
+    await expect(page.getByText('There is no profile "Renamed" any more')).toBeVisible();
+  });
+
+  test("can be chosen for a saved *arr, while profiles are preferred", async ({
+    page,
+    request,
+  }) => {
+    const preferArr = page.locator("#prefer-arr-quality-profile");
+    const profiles = page.getByLabel(/^Quality profile for/);
+    await gotoApp(page, "/settings");
+    await expect(profiles).toHaveCount(2);
+    await preferArr.uncheck();
+    await expect(profiles).toHaveCount(0);
+
+    await deleteConfig(request, "radarr_url");
+    await deleteConfig(request, "sonarr_api_key");
+    await gotoApp(page, "/settings");
+    await expect(preferArr).toBeChecked();
+    await expect(profiles).toHaveCount(0);
+  });
+});
+
 /** What each tab's address is stored with */
 const CONNECTIONS = {
   Jellyfin: ["jellyfin_url", "jellyfin_api_key"],

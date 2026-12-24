@@ -2,7 +2,7 @@
 Configuration API endpoints
 """
 
-from typing import Dict, Iterable, List, Optional
+from typing import Dict, Iterable, List, Literal, Optional
 from typing_extensions import TypedDict
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -12,7 +12,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_db
-from app.models import Config
+from app.models import Config, MediaType
 from app.services.shared.security import (
     LEFTOVER_TEST_KEYS,
     encrypt_if_sensitive,
@@ -20,8 +20,13 @@ from app.services.shared.security import (
     mask_secret,
 )
 from app.models.scoring_rule import ScoringRule
+from app.services.arr.client import ArrClientError
 from app.services.arr.helpers import FOLLOW_KEPT_COPY_KEY, follow_kept_copy_enabled
-from app.services.arr.quality import PREFER_ARR_QUALITY_PROFILE_KEY
+from app.services.arr.quality import (
+    PREFER_ARR_QUALITY_PROFILE_KEY,
+    ArrQualityRanker,
+    ArrQualityUnavailable,
+)
 from app.services.scheduler import Schedule, get_scheduler, load_schedule
 
 
@@ -191,6 +196,23 @@ async def update_arr_quality_profile_setting(
     """
     await _set_bool_config(db, PREFER_ARR_QUALITY_PROFILE_KEY, update.enabled)
     return ArrQualityProfileSetting(enabled=update.enabled)
+
+
+@router.get("/arr-quality-profile/{arr}/profiles", response_model=List[str])
+async def list_arr_quality_profiles(
+    arr: Literal["radarr", "sonarr"], db: AsyncSession = Depends(get_db)
+):
+    """
+    The names of the saved Radarr's or Sonarr's quality profiles
+
+    The one stored as radarr_reference_quality_profile or
+    sonarr_reference_quality_profile ranks the titles that *arr does not track.
+    """
+    media_type = MediaType.MOVIE if arr == "radarr" else MediaType.EPISODE
+    try:
+        return await ArrQualityRanker(db).get_quality_profile_names(media_type)
+    except (ArrQualityUnavailable, ArrClientError) as e:
+        raise HTTPException(status_code=400, detail=str(e))
 
 
 @router.get("/arr-follow-kept-copy", response_model=ArrFollowKeptCopySetting)

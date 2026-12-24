@@ -323,8 +323,8 @@ async function requestError(response: Response): Promise<Error> {
   return new Error(text || response.statusText || `Request failed (${response.status})`);
 }
 
-async function fetchResponse(endpoint: string): Promise<Response> {
-  const response = await fetch(endpoint);
+async function fetchResponse(endpoint: string, init?: RequestInit): Promise<Response> {
+  const response = await fetch(endpoint, init);
 
   if (!response.ok) {
     throw await requestError(response);
@@ -338,53 +338,20 @@ async function fetchAPI<T>(endpoint: string): Promise<T> {
   return response.json() as Promise<T>;
 }
 
-async function postAPI<T, U>(endpoint: string, data: U): Promise<T> {
-  const response = await fetch(endpoint, {
-    method: "POST",
+async function sendAPI<T, U>(method: string, endpoint: string, data: U): Promise<T> {
+  const response = await fetchResponse(endpoint, {
+    method,
     headers: {
       "Content-Type": "application/json",
     },
     body: JSON.stringify(data),
   });
-
-  if (!response.ok) {
-    throw await requestError(response);
-  }
-
   return response.json() as Promise<T>;
 }
 
-async function putAPI<T, U>(endpoint: string, data: U): Promise<T> {
-  const response = await fetch(endpoint, {
-    method: "PUT",
-    headers: {
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify(data),
-  });
-
-  if (!response.ok) {
-    throw await requestError(response);
-  }
-
-  return response.json() as Promise<T>;
-}
-
-async function patchAPI<T, U>(endpoint: string, data: U): Promise<T> {
-  const response = await fetch(endpoint, {
-    method: "PATCH",
-    headers: {
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify(data),
-  });
-
-  if (!response.ok) {
-    throw await requestError(response);
-  }
-
-  return response.json() as Promise<T>;
-}
+const postAPI = <T, U>(endpoint: string, data: U) => sendAPI<T, U>("POST", endpoint, data);
+const putAPI = <T, U>(endpoint: string, data: U) => sendAPI<T, U>("PUT", endpoint, data);
+const patchAPI = <T, U>(endpoint: string, data: U) => sendAPI<T, U>("PATCH", endpoint, data);
 
 export interface UpdateFileKeepResponse {
   success: boolean;

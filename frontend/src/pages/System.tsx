@@ -11,14 +11,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { RefreshCw, Server, Database, Activity, Package, ExternalLink } from "lucide-react";
 import { useState } from "react";
-
-function formatBytes(bytes: number): string {
-  if (bytes === 0) return "0 Bytes";
-  const k = 1024;
-  const sizes = ["Bytes", "KB", "MB", "GB", "TB"];
-  const i = Math.floor(Math.log(bytes) / Math.log(k));
-  return Math.round((bytes / Math.pow(k, i)) * 100) / 100 + " " + sizes[i];
-}
+import { formatBytes } from "@/lib/utils";
 
 function formatUptime(seconds: number | null): string {
   if (!seconds) return "Unknown";

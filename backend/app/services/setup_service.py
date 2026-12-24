@@ -173,9 +173,7 @@ class SetupService:
             plex_service = PlexService(
                 encrypted_token=auth_token, server_name=server_name
             )
-            result = plex_service.test_connection()
-
-            return result
+            return await asyncio.to_thread(plex_service.test_connection)
         except Exception as e:
             logger.error(f"Plex connection test failed: {str(e)}")
             return {"success": False, "error": str(e)}
@@ -310,10 +308,12 @@ class SetupService:
             plex_service = PlexService(
                 encrypted_token=auth_token, server_name=server_name
             )
-            server = plex_service._get_server()
+            sections = await asyncio.to_thread(
+                lambda: plex_service._get_server().library.sections()
+            )
             libraries = []
 
-            for library in server.library.sections():
+            for library in sections:
                 libraries.append(
                     {
                         "key": str(library.key),

@@ -20,6 +20,7 @@ from app.models.duplicate import DuplicateStatus, MediaType
 from app.services.arr.client import ArrClientError
 from app.services.arr.helpers import follow_kept_copy_enabled, kept_file_is_in_item
 from app.services.media_server import (
+    MediaServer,
     MediaServerType,
     get_media_server,
     get_media_servers,
@@ -36,6 +37,9 @@ logger = logging.getLogger(__name__)
 # Two running together both work through the same set: each deletes its files
 # and records them, so the history and the Dashboard count every file twice.
 deletion_lock = asyncio.Lock()
+# Held while a user changes what to keep, and while a deletion reads it. A change
+# is stored before a deletion reads it, or refused as one is running.
+keep_lock = asyncio.Lock()
 
 # Folders a release ships beside its video. They go with it once no other
 # video shares the directory.
@@ -73,11 +77,39 @@ class DeletionPipeline:
         self.sonarr_service = SonarrService(db)
         # Library folders per media server, as the server reports them
         self._library_roots: dict[str, list[str]] = {}
+        # Kept for the run with their connections: Plex's can take half a minute
+        self._media_servers: dict[MediaServerType, MediaServer] = {}
         # What the current file's stages skipped: a note for the result, not an
         # error for the history
         self._not_configured: list[str] = []
 
-    async def _library_root(
+    async def _media_server(self, server_type: MediaServerType) -> MediaServer:
+        """The run's one adapter for a media server"""
+        if server_type not in self._media_servers:
+            self._media_servers[server_type] = await get_media_server(
+                self.db, server_type
+            )
+        return self._media_servers[server_type]
+
+    async def _find_library_roots(self, server_name: str) -> None:
+        """Ask a media server for its library folders, once in a run"""
+        if self.dry_run or server_name in self._library_roots:
+            return
+        self._library_roots[server_name] = []
+        try:
+            server = await self._media_server(MediaServerType(server_name))
+            self._library_roots[server_name] = [
+                path
+                for library in await server.get_libraries()
+                for path in await server.get_library_paths(library["title"])
+            ]
+        except Exception as e:
+            logger.warning(
+                f"Leaving emptied folders in place: the library folders "
+                f"of '{server_name}' are unknown ({e})"
+            )
+
+    def _library_root(
         self, duplicate_file: DuplicateFile, located_path: Optional[str]
     ) -> Optional[str]:
         """
@@ -88,30 +120,15 @@ class DeletionPipeline:
         of the server that reported the file, so it is None when that server
         cannot list them, and then no folder is removed.
         """
-        if self.dry_run or not located_path:
+        if not located_path:
             return None
-
-        server_name = duplicate_file.duplicate_set.media_server
-        if server_name not in self._library_roots:
-            self._library_roots[server_name] = []
-            try:
-                server = await get_media_server(self.db, MediaServerType(server_name))
-                self._library_roots[server_name] = [
-                    path
-                    for library in await server.get_libraries()
-                    for path in await server.get_library_paths(library["title"])
-                ]
-            except Exception as e:
-                logger.warning(
-                    f"Leaving emptied folders in place: the library folders "
-                    f"of '{server_name}' are unknown ({e})"
-                )
 
         # The innermost library holding the file. Below it, the server's path
         # and the located one are the same, whatever each mounts it as.
         server_path = duplicate_file.file_path
+        roots = self._library_roots.get(duplicate_file.duplicate_set.media_server, [])
         for root in sorted(
-            (path.rstrip("/") for path in self._library_roots[server_name]),
+            (path.rstrip("/") for path in roots),
             key=len,
             reverse=True,
         ):
@@ -239,6 +256,8 @@ class DeletionPipeline:
         the files an earlier attempt already deleted.
         """
         outcome = SetDeletion()
+        # Before anything is looked at or removed: it can take half a minute
+        await self._find_library_roots(duplicate_set.media_server)
         kept = [file for file in duplicate_set.files if file.keep]
         unwanted = [file for file in duplicate_set.files if not file.keep]
 
@@ -315,6 +334,7 @@ class DeletionPipeline:
             duplicate_set.space_to_reclaim = outcome.space_reclaimed + sum(
                 file.file_size for file in unwanted if file.id in already_deleted
             )
+            await self.db.commit()
         return outcome
 
     async def delete_file(
@@ -426,7 +446,7 @@ class DeletionPipeline:
         # Resolved before any stage removes the file, so later stages still
         # know where it lived.
         located_path = self._locate_file(file_path, duplicate_file.file_size)
-        library_root = await self._library_root(duplicate_file, located_path)
+        library_root = self._library_root(duplicate_file, located_path)
 
         try:
             # Stage 1: Remove from *arr and delete files
@@ -448,8 +468,10 @@ class DeletionPipeline:
             await self.db.commit()
 
             # Stage 4: Refresh the item on the media server that reported it, and
-            # tell every other server the file is gone
+            # tell every other server the file is gone. They can be slow to answer,
+            # so nothing is left uncommitted meanwhile: that would lock SQLite
             await self._stage_media_server_refresh(history, duplicate_file)
+            await self.db.commit()
             await self._tell_other_servers(duplicate_file)
 
             # Store metadata in history
@@ -971,7 +993,7 @@ class DeletionPipeline:
             return
 
         try:
-            server = await get_media_server(self.db, server_type)
+            server = await self._media_server(server_type)
 
             if await server.refresh_item(duplicate_set.item_id):
                 history.media_server_refreshed = True
@@ -1006,9 +1028,10 @@ class DeletionPipeline:
         """
         path = duplicate_file.file_path
         owner = duplicate_file.duplicate_set.media_server
-        for server in await get_media_servers(self.db):
-            if server.type.value == owner:
+        for configured in await get_media_servers(self.db):
+            if configured.type.value == owner:
                 continue
+            server = self._media_servers.setdefault(configured.type, configured)
             if self.dry_run:
                 logger.info(f"[DRY-RUN] Would tell {server.type.value} {path} is gone")
             elif await server.refresh_path(path):

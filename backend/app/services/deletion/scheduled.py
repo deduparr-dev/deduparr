@@ -10,7 +10,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import selectinload
 
 from app.models import DuplicateSet, DuplicateStatus
-from app.services.deletion.pipeline import DeletionPipeline
+from app.services.deletion.pipeline import DeletionPipeline, keep_lock
 from app.services.notifications.helpers import detail_lines, send_notification
 
 logger = logging.getLogger(__name__)
@@ -43,11 +43,12 @@ class ScheduledDeletionService:
         logger.info(f"Starting scheduled deletion (dry_run={dry_run})")
 
         # Get all PENDING duplicate sets (found by scheduled scans, not yet processed)
-        result = await self.db.execute(
-            select(DuplicateSet)
-            .options(selectinload(DuplicateSet.files))
-            .where(DuplicateSet.status == DuplicateStatus.PENDING)
-        )
+        async with keep_lock:
+            result = await self.db.execute(
+                select(DuplicateSet)
+                .options(selectinload(DuplicateSet.files))
+                .where(DuplicateSet.status == DuplicateStatus.PENDING)
+            )
         pending_sets = result.scalars().all()
 
         if not pending_sets:
@@ -91,10 +92,6 @@ class ScheduledDeletionService:
             warnings.extend(outcome.warnings)
             if not outcome.errors:
                 sets_processed += 1
-
-        # Commit changes
-        if not dry_run:
-            await self.db.commit()
 
         summary = {
             "sets_processed": sets_processed,

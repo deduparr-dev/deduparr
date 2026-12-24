@@ -11,6 +11,7 @@ from unittest.mock import MagicMock, AsyncMock, patch
 from app.core.config import settings
 from app.services.deletion.pipeline import DeletionPipeline
 from app.services.download.qbittorrent_service import TorrentMatch
+from jellyfin_apiclient_python.connection_manager import CONNECTION_STATE
 from sqlalchemy import select
 from sqlalchemy.orm import selectinload
 from app.models import DuplicateSet, DuplicateFile, DeletionHistory
@@ -938,6 +939,18 @@ async def _with_files(test_db, set_id: int) -> DuplicateSet:
     ).scalar_one()
 
 
+async def _set_on_disk(create_set, create_file, folder, **kwargs) -> DuplicateSet:
+    """A set of two files that exist, one of them kept"""
+    dup_set = await create_set(**kwargs)
+    for name in ("keep", "drop"):
+        path = folder / f"{name}-{dup_set.id}.mkv"
+        path.write_bytes(b"x")
+        await create_file(
+            dup_set.id, file_path=str(path), file_size=1, keep=name == "keep"
+        )
+    return dup_set
+
+
 @pytest.mark.asyncio
 async def test_delete_set_deletes_nothing_once_its_kept_file_is_gone(
     test_db, create_duplicate_set, create_duplicate_file, tmp_path
@@ -1140,6 +1153,102 @@ async def test_delete_set_tells_every_other_server_the_file_is_gone(
     plex.refresh_item.assert_awaited_once_with(dup_set.item_id)
     jellyfin.refresh_path.assert_awaited_once_with(str(drop))
     plex.refresh_path.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_no_media_server_is_asked_while_a_write_is_open(
+    test_db,
+    create_duplicate_set,
+    create_duplicate_file,
+    create_deletion_history,
+    tmp_path,
+    monkeypatch,
+):
+    """
+    SQLite has one writer at a time, and a server can take half a minute to
+    answer: another request's write failed meanwhile with "database is locked".
+    """
+    pooled = await (await test_db.connection()).get_raw_connection()
+    sqlite = pooled.driver_connection
+    write_open = []
+
+    class Client(MagicMock):
+        """A server's own client, noting at each call whether a write is open"""
+
+        def __call__(self, *args, **kwargs):
+            write_open.append(sqlite.in_transaction)
+            return super().__call__(*args, **kwargs)
+
+    plex, jellyfin = Client(), Client()
+    client = jellyfin.return_value
+    client.authenticate.return_value = {"State": CONNECTION_STATE.SignedIn}
+    client.jellyfin.get_users.return_value = [
+        {"Id": "admin", "Policy": {"IsAdministrator": True}}
+    ]
+    services = "app.services.media_server"
+    monkeypatch.setattr(f"{services}.plex_service.MyPlexAccount", plex)
+    monkeypatch.setattr(f"{services}.jellyfin_adapter.JellyfinClient", jellyfin)
+    test_db.add_all(
+        [
+            Config(key="plex_auth_token", value=encrypt_test_password("token")),
+            Config(key="plex_server_name", value="Plex"),
+            Config(key="jellyfin_url", value="http://jellyfin:8096"),
+            Config(key="jellyfin_api_key", value=encrypt_test_password("key")),
+        ]
+    )
+    # An earlier attempt deleted the first set's file, so only its status is left
+    first, second = [
+        await _set_on_disk(
+            create_duplicate_set, create_duplicate_file, tmp_path, media_server=owner
+        )
+        for owner in ("jellyfin", "plex")
+    ]
+    first = await _with_files(test_db, first.id)
+    await create_deletion_history(
+        next(file.id for file in first.files if not file.keep), deleted_from_disk=True
+    )
+
+    pipeline = DeletionPipeline(test_db, dry_run=False)
+    await pipeline.delete_set(first)
+    await pipeline.delete_set(await _with_files(test_db, second.id))
+
+    server = plex.return_value.resource.return_value.connect.return_value
+    server.fetchItem.assert_called_once()
+    client.jellyfin._post.assert_called_once()
+    assert not any(write_open)
+
+
+@pytest.mark.asyncio
+async def test_a_run_connects_to_plex_once(
+    test_db, create_duplicate_set, create_duplicate_file, tmp_path, monkeypatch
+):
+    """
+    Reaching Plex through plex.tv can take half a minute, and a run did it again
+    for every file, as the server of the set and as the other one.
+    """
+    account = MagicMock()
+    connect = account.return_value.resource.return_value.connect
+    monkeypatch.setattr("app.services.media_server.plex_service.MyPlexAccount", account)
+    test_db.add_all(
+        [
+            Config(key="plex_auth_token", value=encrypt_test_password("token")),
+            Config(key="plex_server_name", value="Plex"),
+        ]
+    )
+    await test_db.commit()
+
+    pipeline = DeletionPipeline(test_db, dry_run=False)
+    for owner in ("jellyfin", "plex", "jellyfin", "plex"):
+        dup_set = await _set_on_disk(
+            create_duplicate_set, create_duplicate_file, tmp_path, media_server=owner
+        )
+        await pipeline.delete_set(await _with_files(test_db, dup_set.id))
+
+    # Twice told that a file is gone, and once asked for its library folders
+    assert connect.return_value.library.sections.call_count == 3
+    assert connect.return_value.fetchItem.call_count == 2
+    account.assert_called_once()
+    connect.assert_called_once()
 
 
 @pytest.mark.asyncio

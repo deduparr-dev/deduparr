@@ -2,13 +2,24 @@
 Tests for scan API routes
 """
 
+import asyncio
+
 import pytest
 from datetime import datetime, timezone
 from unittest.mock import AsyncMock, patch
 from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
-from app.api.routes.scan import DELETION_RUNNING, get_configured_media_servers
+from app.api.routes import scan
+from app.api.routes.scan import (
+    DELETION_RUNNING,
+    DeleteRequest,
+    delete_all_duplicate_sets,
+    delete_duplicate_set,
+    get_configured_media_servers,
+)
+from app.services.deletion import scheduled
 from app.services.deletion.pipeline import deletion_lock
 from app.services.media_server import (
     DuplicateGroup,
@@ -718,6 +729,82 @@ async def test_a_deletion_is_refused_while_another_runs(
     assert drop.exists()
     await test_db.refresh(dup_set)
     assert dup_set.status == DuplicateStatus.PENDING
+
+
+@pytest.mark.asyncio
+async def test_what_to_keep_is_not_changed_while_a_deletion_runs(
+    client, test_db, create_duplicate_set, create_duplicate_file
+):
+    """The run has read it: a file was marked to keep, and then deleted"""
+    dup_set = await create_duplicate_set(title="Busy")
+    await create_duplicate_file(dup_set.id, file_path="/media/keep.mkv", keep=True)
+    drop = await create_duplicate_file(dup_set.id, file_path="/media/drop.mkv")
+
+    async with deletion_lock:
+        response = await client.patch(
+            f"/api/scan/duplicates/{dup_set.id}/files/{drop.id}", json={"keep": True}
+        )
+
+    assert response.status_code == 409
+    assert response.json()["detail"] == DELETION_RUNNING
+    await test_db.refresh(drop)
+    assert drop.keep is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "delete",
+    [
+        lambda db, set_id: delete_duplicate_set(
+            set_id, DeleteRequest(dry_run=False), db
+        ),
+        lambda db, set_id: delete_all_duplicate_sets(DeleteRequest(dry_run=False), db),
+    ],
+)
+async def test_a_deletion_waits_for_a_change_of_what_to_keep(
+    client,
+    test_db,
+    create_duplicate_set,
+    create_duplicate_file,
+    tmp_path,
+    monkeypatch,
+    delete,
+):
+    """It starts while the change waits for the database, and has to read it"""
+    dup_set = await create_duplicate_set(title="Busy", media_server="disk")
+    paths = [tmp_path / name for name in ("best.mkv", "marked.mkv", "unwanted.mkv")]
+    files = []
+    for path in paths:
+        path.write_bytes(b"x")
+        files.append(
+            await create_duplicate_file(
+                dup_set.id, file_path=str(path), file_size=1, keep=path == paths[0]
+            )
+        )
+    # Once waited for, a lock stays bound to its event loop, and each test has its own
+    assert scan.keep_lock is scheduled.keep_lock
+    lock = asyncio.Lock()
+    monkeypatch.setattr(scan, "keep_lock", lock)
+    monkeypatch.setattr(scheduled, "keep_lock", lock)
+    execute, deletions = test_db.execute, []
+
+    async def answer_late(statement):
+        if not deletions:
+            deletions.append(asyncio.create_task(delete(other_request, dup_set.id)))
+            while not (deletion_lock.locked() or deletions[0].done()):
+                await asyncio.sleep(0)
+        return await execute(statement)
+
+    async with AsyncSession(test_db.bind, expire_on_commit=False) as other_request:
+        monkeypatch.setattr(test_db, "execute", answer_late)
+        response = await client.patch(
+            f"/api/scan/duplicates/{dup_set.id}/files/{files[1].id}",
+            json={"keep": True},
+        )
+        await asyncio.gather(*deletions)
+
+    assert response.status_code == 200
+    assert [path.exists() for path in paths] == [True, True, False]
 
 
 @pytest.mark.asyncio

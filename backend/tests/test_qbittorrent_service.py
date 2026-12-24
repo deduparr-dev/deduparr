@@ -2,8 +2,14 @@
 Tests for qBittorrent service
 """
 
+import asyncio
+import gc
+import logging
+import threading
+from unittest.mock import DEFAULT, MagicMock, patch
+
 import pytest
-from unittest.mock import MagicMock, patch
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.services.download.qbittorrent_service import QBittorrentService
 from app.models.config import Config
@@ -132,7 +138,7 @@ def _torrent(torrent_hash: str, save_path: str, *files: tuple[str, int]):
     return torrent
 
 
-async def _find(test_db, torrents, file_path: str, file_size: int):
+async def _configure(test_db: AsyncSession) -> None:
     test_db.add_all(
         [
             Config(key="qbittorrent_url", value="http://localhost:8080"),
@@ -143,6 +149,10 @@ async def _find(test_db, torrents, file_path: str, file_size: int):
         ]
     )
     await test_db.commit()
+
+
+async def _find(test_db, torrents, file_path: str, file_size: int):
+    await _configure(test_db)
 
     with patch("app.services.download.qbittorrent_service.Client") as client_class:
         client = client_class.return_value
@@ -328,3 +338,84 @@ async def test_wrong_credentials_are_named(test_db):
 
         with pytest.raises(ValueError, match="rejected the username or password"):
             await QBittorrentService(test_db)._get_client()
+
+
+@pytest.mark.asyncio
+async def test_a_slow_qbittorrent_never_holds_up_the_api(test_db: AsyncSession) -> None:
+    """A search asks for the files of every torrent, and no other request was answered."""
+
+    def ask(*args: object, **kwargs: object) -> object:
+        assert threading.current_thread() is not threading.main_thread()
+        return DEFAULT
+
+    await _configure(test_db)
+    torrent = _torrent("abc123", "/downloads", ("Movie.mkv", 1000))
+
+    with patch("app.services.download.qbittorrent_service.Client") as client_class:
+        client = client_class.return_value
+        client.torrents_info.return_value = [torrent]
+        client.torrents_files.return_value = torrent.files
+        for call in (
+            client.auth_log_in,
+            client.torrents_info,
+            client.torrents_files,
+            client.torrents_delete,
+            client.app_version,
+        ):
+            call.side_effect = ask
+        service = QBittorrentService(test_db)
+
+        assert await service.find_item_by_file_path("/downloads/Movie.mkv", 1000)
+        assert await service.remove_item("abc123")
+        assert (await service.test_connection())["success"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error, logged",
+    [
+        (None, "Removed item abc123"),
+        (TimeoutError("no answer"), "Error removing item abc123: no answer"),
+    ],
+)
+async def test_a_cancelled_removal_waits_for_qbittorrent(
+    test_db: AsyncSession,
+    caplog: pytest.LogCaptureFixture,
+    error: Exception | None,
+    logged: str,
+) -> None:
+    """
+    Switching scheduled scans off cancels a scheduled deletion that is running.
+    The next deletion must not start before qBittorrent is done for that one,
+    and what became of the removal is still in the log.
+    """
+    caplog.set_level(logging.INFO)
+    asked, done = threading.Event(), threading.Event()
+
+    def delete(**_: object) -> None:
+        asked.set()
+        done.wait(5)
+        if error:
+            raise error
+
+    await _configure(test_db)
+    with patch("app.services.download.qbittorrent_service.Client") as client_class:
+        client_class.return_value.torrents_delete.side_effect = delete
+        removal = asyncio.create_task(QBittorrentService(test_db).remove_item("abc123"))
+        assert await asyncio.to_thread(asked.wait, 5)
+
+        for _ in range(2):  # Cancelled again while it waits
+            removal.cancel()
+            for _ in range(5):  # Enough for a removal that does not wait to end
+                await asyncio.sleep(0)
+            assert not removal.done()
+
+        done.set()
+        await asyncio.wait([removal])
+    assert removal.cancelled()
+    del removal
+    gc.collect()  # When asyncio reports an exception that nobody retrieved
+    (record,) = (
+        r for r in caplog.records if "abc123" in r.message or r.name == "asyncio"
+    )
+    assert record.message.startswith(logged)

@@ -1,9 +1,15 @@
 """
 qBittorrent service for media library management
+
+qbittorrentapi is synchronous, and finding a file asks for the files of every
+torrent, so each call is dispatched to a worker thread and never blocks the
+event loop.
 """
 
+import asyncio
 import logging
 import os
+from contextlib import suppress
 from typing import Dict, NamedTuple, Optional
 
 from qbittorrentapi import APIConnectionError, Client, LoginFailed
@@ -52,7 +58,7 @@ class QBittorrentService(BaseExternalService):
                 username=config["username"],
                 password=config["password"],
             )
-            client.auth_log_in()
+            await asyncio.to_thread(client.auth_log_in)
             return client
         except LoginFailed:
             # qbittorrent-api raises it without a message
@@ -80,8 +86,10 @@ class QBittorrentService(BaseExternalService):
 
         try:
             holders = []
-            for torrent in client.torrents_info():
-                files = client.torrents_files(torrent_hash=torrent.hash)
+            for torrent in await asyncio.to_thread(client.torrents_info):
+                files = await asyncio.to_thread(
+                    client.torrents_files, torrent_hash=torrent.hash
+                )
                 found = next(
                     (
                         f
@@ -133,13 +141,26 @@ class QBittorrentService(BaseExternalService):
         """
         client = await self._get_client()
 
-        try:
-            client.torrents_delete(delete_files=delete_files, torrent_hashes=item_hash)
+        def remove() -> None:
+            try:
+                client.torrents_delete(
+                    delete_files=delete_files, torrent_hashes=item_hash
+                )
+            except Exception as e:
+                logger.error(f"Error removing item {item_hash}: {e}")
+                raise
             logger.info(f"Removed item {item_hash} (delete_files={delete_files})")
-            return True
-        except Exception as e:
-            logger.error(f"Error removing item {item_hash}: {e}")
-            raise
+
+        removal = asyncio.create_task(asyncio.to_thread(remove))
+        try:
+            await asyncio.shield(removal)
+        finally:
+            # A cancelled deletion keeps its lock until qBittorrent is done
+            while not removal.done():
+                with suppress(asyncio.CancelledError):
+                    await asyncio.wait([removal])
+            removal.exception()  # Logged by remove(), asyncio need not report it
+        return True
 
     async def test_connection(self) -> Dict[str, str | bool]:
         """
@@ -151,7 +172,7 @@ class QBittorrentService(BaseExternalService):
         """
         try:
             client = await self._get_client()
-            version = client.app_version()
+            version = await asyncio.to_thread(client.app_version)
             return {"success": True, "version": version}
         except Exception as e:
             logger.error(f"qBittorrent connection test failed: {e}")

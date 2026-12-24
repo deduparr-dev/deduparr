@@ -352,5 +352,6 @@ except ArrClientError as e:
 
 `QBittorrentService` (`services/download/qbittorrent_service.py`) finds the
 torrent holding a file and removes it by hash; the deletion pipeline above says
-when. `qbittorrent-api` sends `hash` in the POST form, encodes booleans as
+when. `qbittorrent-api` is synchronous, so every call goes through
+`asyncio.to_thread`. It sends `hash` in the POST form, encodes booleans as
 `"True"`, and raises `LoginFailed` with no message; the stand-in mirrors this.

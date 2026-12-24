@@ -7,9 +7,6 @@ from typing import Annotated, Literal, Optional
 from pydantic import ConfigDict, Field
 from pydantic_settings import BaseSettings
 
-# Import version from package
-from app import DEDUPARR_VERSION
-
 # The values a schedule can hold, from the environment or saved in Settings
 ScanScheduleMode = Literal["daily", "interval"]
 ScanTime = Annotated[str, Field(pattern=r"^([01]\d|2[0-3]):[0-5]\d$")]  # HH:MM
@@ -23,8 +20,6 @@ class Settings(BaseSettings):
     model_config = ConfigDict(env_file=".env", case_sensitive=False, extra="ignore")
 
     # Application
-    app_name: str = "Deduparr"
-    app_version: str = DEDUPARR_VERSION
     debug: bool = False
     log_level: str = "DEBUG"  # DEBUG, INFO, WARNING, ERROR, CRITICAL
 

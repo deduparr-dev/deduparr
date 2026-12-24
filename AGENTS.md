@@ -391,7 +391,7 @@ except ValueError as e:
 
 ## Common Gotchas
 
-1. **SQLite WAL Mode**: Applied in `init_db()` for concurrency. Don't remove these PRAGMAs.
+1. **SQLite settings**: WAL mode stays with the file and is set in `init_db()`; the others last as long as a connection, so `core/database.py` sets them for each. Don't remove these PRAGMAs.
 2. **Async Session Cleanup**: Always use `async with` or `try/finally` to close sessions.
 3. **Plex Media Structure**: Files are at `media.media[0].parts[0].file`, not directly on media object.
 4. **Model Imports**: Import from `app.models` package (models/__init__.py), not individual files.

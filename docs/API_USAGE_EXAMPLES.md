@@ -252,7 +252,7 @@ Files are then ranked the way Radarr/Sonarr rank upgrades:
 
 Radarr is used for movies and Sonarr for episodes; Radarr is called on `/api/v3`, Sonarr on `/api/v5` with a fallback to `/api/v3`. Tracked files are read from `moviefile` or `episodefile`. Files the *arr does not track yet are read from their names with `parse`, against the item's own quality profile. When the kept file is untracked, the deletion pipeline's existing rescan makes the *arr import it.
 
-If any file in a duplicate set cannot be evaluated (no matching movie/series, *arr not configured or unreachable, or a quality the *arr cannot parse), the **whole set** uses Deduparr's score and the reason is logged. The two scales are never mixed within one set. Files ranked by the *arr show their quality and custom format score in the duplicate set (`file_metadata.arr_quality` and `file_metadata.arr_custom_format_score`).
+If any file in a duplicate set cannot be evaluated (no matching movie/series, *arr not configured or unreachable, a quality the *arr cannot parse, or a file name that gives another resolution than the file has, as the *arr guesses one for a name without), the **whole set** uses Deduparr's score and the reason is logged. The two scales are never mixed within one set. Files ranked by the *arr show their quality and custom format score in the duplicate set (`file_metadata.arr_quality` and `file_metadata.arr_custom_format_score`).
 
 The setting applies when a duplicate set is created, or re-ranked because its files changed. Existing pending sets and keep choices made by hand are left as they are.
 

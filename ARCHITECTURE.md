@@ -318,7 +318,8 @@ Deduparr relies on:
 - A delete answers 200 with an empty body, not JSON.
 - `/manualimport` with the item's id answers "Unknown" for a file not imported
   yet, and Sonarr gives no quality at all without it; `/parse?title=<file name>`
-  reads the quality and custom formats on both.
+  reads the quality and custom formats on both. It guesses the resolution a name
+  leaves out (720p for `Film (2020).mkv`), where an import takes the file's own.
 - Sonarr's episode files do not name their episodes.
 - `RescanMovie`/`RescanSeries` re-read one item from disk, or every item when
   given no id.

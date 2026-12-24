@@ -80,7 +80,7 @@ class ScanScheduler:
                     return
 
                 totals = await run_scan(db)
-                if not totals.libraries_scanned:
+                if not totals.libraries_scanned and not totals.skipped:
                     logger.warning("No libraries selected - skipping scheduled scan")
                     return
 
@@ -94,13 +94,7 @@ class ScanScheduler:
                         send_scan_complete_email,
                     )
 
-                    await send_scan_complete_email(
-                        db=db,
-                        duplicates_found=totals.duplicates_found,
-                        sets_created=totals.sets_created,
-                        sets_existing=totals.sets_updated,
-                        libraries_scanned=totals.libraries_scanned,
-                    )
+                    await send_scan_complete_email(db, totals)
                 except Exception as e:
                     logger.warning(f"Failed to send scheduled scan email: {e}")
 

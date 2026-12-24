@@ -13,7 +13,11 @@ from app.core.config import settings
 from app.core.database import AsyncSessionLocal, init_db
 from app.api.routes import config, setup, scoring, stats, scan, system
 from app.services.scheduler import get_scheduler, load_schedule
-from app.services.shared.security import SensitiveDataFilter, secure_stored_secrets
+from app.services.shared.security import (
+    SensitiveDataFilter,
+    get_or_create_key_file,
+    secure_stored_secrets,
+)
 from app.services.system_service import SystemService
 
 # Configure logging based on environment variable
@@ -43,6 +47,8 @@ logger = logging.getLogger(__name__)
 async def lifespan(app: FastAPI):
     """Lifespan context manager for startup and shutdown events"""
     # Startup
+    # First, as no secret can be stored without a key that is kept
+    get_or_create_key_file()
     await init_db()
     async with AsyncSessionLocal() as db:
         await secure_stored_secrets(db)
@@ -88,15 +94,6 @@ app.include_router(scoring.router, prefix="/api/scoring", tags=["scoring"])
 app.include_router(stats.router, prefix="/api/stats", tags=["stats"])
 app.include_router(scan.router, prefix="/api/scan", tags=["scan"])
 app.include_router(system.router, prefix="/api", tags=["system"])
-
-# Additional routes will be added as they are implemented
-# from app.api.routes import duplicates, history, stats
-# app.include_router(duplicates.router, prefix="/api/duplicates", tags=["duplicates"])
-# app.include_router(history.router, prefix="/api/history", tags=["history"])
-# app.include_router(stats.router, prefix="/api/stats", tags=["stats"])
-
-# Serve frontend static files (in production)
-# app.mount("/", StaticFiles(directory="frontend/dist", html=True), name="frontend")
 
 
 if __name__ == "__main__":

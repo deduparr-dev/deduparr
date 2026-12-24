@@ -85,6 +85,31 @@ async def test_get_dashboard_stats_with_duplicates(test_db):
 
 
 @pytest.mark.asyncio
+async def test_every_pending_set_is_counted_by_type(test_db):
+    """The Dashboard counted them among the newest 1000 sets of any status"""
+    now = datetime.now(timezone.utc)
+    newest = [(MediaType.MOVIE, DuplicateStatus.PENDING, now)] * 600
+    newest += [(MediaType.EPISODE, DuplicateStatus.PROCESSED, now)] * 500
+    older = [(MediaType.EPISODE, DuplicateStatus.PENDING, now - timedelta(1))] * 2
+    test_db.add_all(
+        DuplicateSet(
+            item_id=str(i),
+            title="Test",
+            media_type=media_type,
+            status=status,
+            found_at=found_at,
+        )
+        for i, (media_type, status, found_at) in enumerate(newest + older)
+    )
+    await test_db.commit()
+
+    stats = await StatsService(test_db).get_dashboard_stats()
+
+    assert stats.pending_duplicates == 602
+    assert (stats.pending_movies, stats.pending_episodes) == (600, 2)
+
+
+@pytest.mark.asyncio
 async def test_get_dashboard_stats_with_deletions(test_db):
     """Test dashboard stats with deletion history"""
     now = datetime.now(timezone.utc)

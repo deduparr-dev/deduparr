@@ -21,12 +21,7 @@ from app.services.stats_service import pending_unwanted_files
 from app.models.duplicate import DuplicateStatus, MediaType, encode_inode
 from app.services.deletion.pipeline import DeletionPipeline, deletion_lock, keep_lock
 from app.services.deletion.scheduled import ScheduledDeletionService
-from app.services.scan.disk_scan import (
-    DiskScanConfig,
-    DiskScanService,
-    DuplicateDetectionStrategy,
-    HardlinkHandling,
-)
+from app.services.scan.disk_scan import DiskScanService
 from app.services.media_server import (
     MediaServer,
     MediaServerType,
@@ -640,13 +635,7 @@ async def dev_disk_scan(
             total_sets=0,
         )
 
-    # Initialize disk scan service with NAME_ONLY strategy
-    disk_config = DiskScanConfig(
-        strategy=DuplicateDetectionStrategy.NAME_ONLY,
-        hardlink_handling=HardlinkHandling.EXCLUDE,
-        enable_checksum=False,
-    )
-    disk_service = DiskScanService(config=disk_config)
+    disk_service = DiskScanService()
 
     # Scan based on media type
     media_type = MediaType.MOVIE if request.media_type == "movie" else MediaType.EPISODE

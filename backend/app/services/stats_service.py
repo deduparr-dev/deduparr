@@ -3,9 +3,10 @@ Statistics service for dashboard
 """
 
 from collections import Counter
-from datetime import datetime
+from datetime import datetime, timezone
+from typing import Annotated
 
-from pydantic import BaseModel, ConfigDict, field_serializer
+from pydantic import BaseModel, ConfigDict, PlainSerializer
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -16,6 +17,16 @@ from app.models import (
     DuplicateStatus,
     MediaType,
 )
+
+
+def _to_utc_iso(dt: datetime) -> str:
+    """ISO format with a Z; a naive time, as SQLite returns it, is UTC"""
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.isoformat().replace("+00:00", "Z")
+
+
+UtcDatetime = Annotated[datetime, PlainSerializer(_to_utc_iso)]
 
 
 class DashboardStats(BaseModel):
@@ -45,18 +56,8 @@ class RecentActivity(BaseModel):
     title: str
     media_type: str
     status: str
-    found_at: datetime
+    found_at: UtcDatetime
     space_to_reclaim: int
-
-    @field_serializer("found_at")
-    def serialize_found_at(self, dt: datetime) -> str:
-        """Serialize datetime to ISO format with Z suffix for UTC"""
-        if dt.tzinfo is None:
-            # If naive, assume UTC
-            from datetime import timezone
-
-            dt = dt.replace(tzinfo=timezone.utc)
-        return dt.isoformat().replace("+00:00", "Z")
 
 
 class DeletionActivity(BaseModel):
@@ -66,19 +67,9 @@ class DeletionActivity(BaseModel):
 
     id: int
     file_path: str
-    deleted_at: datetime
+    deleted_at: UtcDatetime
     is_complete: bool
     error: str | None
-
-    @field_serializer("deleted_at")
-    def serialize_deleted_at(self, dt: datetime) -> str:
-        """Serialize datetime to ISO format with Z suffix for UTC"""
-        if dt.tzinfo is None:
-            # If naive, assume UTC
-            from datetime import timezone
-
-            dt = dt.replace(tzinfo=timezone.utc)
-        return dt.isoformat().replace("+00:00", "Z")
 
 
 def pending_unwanted_files():

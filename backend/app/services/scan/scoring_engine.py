@@ -212,7 +212,6 @@ class ScoringEngine:
             Additional score from custom rules
         """
         score = 0
-        file_path_lower = metadata.file_path.lower()
 
         for rule in custom_rules:
             if not rule.get("enabled", True):
@@ -222,7 +221,7 @@ class ScoringEngine:
             modifier = rule.get("score_modifier", 0)
 
             try:
-                if re.search(pattern.lower(), file_path_lower):
+                if re.search(pattern, metadata.file_path, re.IGNORECASE):
                     score += modifier
                     logger.debug(f"Custom rule '{pattern}' matched, added {modifier}")
             except re.error as e:

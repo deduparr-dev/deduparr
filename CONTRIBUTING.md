@@ -47,7 +47,8 @@ Terminal 1 (Backend):
 ```bash
 cd backend
 source venv/bin/activate
-export DATABASE_URL="sqlite:///$PWD/deduparr.db"  # the default, /config/deduparr.db, needs root
+# The defaults, /config/deduparr.db and /app/data/.encryption_key, need root
+export DATABASE_URL="sqlite:///$PWD/deduparr.db" ENCRYPTION_KEY_FILE="$PWD/.encryption_key"
 python -m app.main
 # API runs on http://localhost:3001
 ```

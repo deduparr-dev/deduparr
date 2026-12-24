@@ -137,7 +137,7 @@ sequenceDiagram
 
 **Security Features:**
 - **Encrypted secrets**: tokens, API keys and passwords are stored encrypted with Fernet (`cryptography`), under a key derived from the key file; startup converts older signed or plain values. The API returns a set secret only as `SECRET_MASK`, and sending the mask or a blank back keeps the stored one. A connection test sends a stored secret only to the server stored with it
-- **File-based key**: stored in `/app/data/.encryption_key` (separate from database). Losing it loses the secrets, which are then entered again
+- **File-based key**: stored in `/app/data/.encryption_key` (separate from database). Losing it loses the secrets, which are then entered again. Deduparr does not start when it can neither read nor create it
 - **No CORS**: the frontend is same-origin, so another site in the browser cannot call the API; there is still no login
 - **Secure Logging**: secrets are never logged, not even in part; a logging filter masks known patterns
 
@@ -323,7 +323,8 @@ Deduparr relies on:
 - A delete answers 200 with an empty body, not JSON.
 - `/manualimport` with the item's id answers "Unknown" for a file not imported
   yet, and Sonarr gives no quality at all without it; `/parse?title=<file name>`
-  reads the quality and custom formats on both.
+  reads the quality and custom formats on both. It guesses the resolution a name
+  leaves out (720p for `Film (2020).mkv`), where an import takes the file's own.
 - Sonarr's episode files do not name their episodes.
 - `RescanMovie`/`RescanSeries` re-read one item from disk, or every item when
   given no id.

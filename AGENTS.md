@@ -139,7 +139,7 @@ A test records approved behaviour and guards it. What earns one: a data-safety g
    - Access refs directly: `function MyInput({ ref, ...props }: Props) { return <input ref={ref} {...props} /> }`
    - Ref cleanup: Return cleanup function from ref callbacks
    - Example: `ref={(node) => { /* setup */; return () => { /* cleanup */ }; }}`
-   - **All UI components updated**: Input, Button, Label, Checkbox, Card, Toast, Tooltip now use this pattern
+   - **All UI components updated**: Input, Button, Label, Checkbox, Card, Toast now use this pattern
 
 4. **Loading States with `useTransition`**:
    - **Use `useTransition`** instead of manual loading state management
@@ -280,7 +280,8 @@ cd backend
 python -m venv venv
 source venv/bin/activate
 pip install -r requirements.txt
-export DATABASE_URL="sqlite:///$PWD/deduparr.db"  # the default, /config/deduparr.db, needs root
+# The defaults, /config/deduparr.db and /app/data/.encryption_key, need root
+export DATABASE_URL="sqlite:///$PWD/deduparr.db" ENCRYPTION_KEY_FILE="$PWD/.encryption_key"
 python -m app.main
 
 # Frontend (port 3000)
@@ -390,7 +391,7 @@ except ValueError as e:
 
 ## Common Gotchas
 
-1. **SQLite WAL Mode**: Applied in `init_db()` for concurrency. Don't remove these PRAGMAs.
+1. **SQLite settings**: WAL mode stays with the file and is set in `init_db()`; the others last as long as a connection, so `core/database.py` sets them for each. Don't remove these PRAGMAs.
 2. **Async Session Cleanup**: Always use `async with` or `try/finally` to close sessions.
 3. **Plex Media Structure**: Files are at `media.media[0].parts[0].file`, not directly on media object.
 4. **Model Imports**: Import from `app.models` package (models/__init__.py), not individual files.

@@ -125,7 +125,7 @@ export default defineConfig({
     },
     {
       // Serve the real production build, proxying /api to the test backend.
-      command: "npm run build && npm run preview",
+      command: `npm run build && npm run preview -- --port ${FRONTEND_PORT}`,
       cwd: ROOT_DIR,
       url: FRONTEND_URL,
       reuseExistingServer: !process.env.CI,

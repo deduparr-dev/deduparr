@@ -5,6 +5,7 @@ Finds duplicates through the configured media server, optionally widened by a
 filesystem scan for files the server has not catalogued.
 """
 
+import asyncio
 import logging
 from typing import Awaitable, Callable, Dict, List
 
@@ -81,7 +82,9 @@ class ScanOrchestrator:
                 )
                 return groups
 
-            self._report_disk_only(find_on_disk(paths), groups)
+            # It looks at every file of the library, so not on the event loop
+            disk_results = await asyncio.to_thread(find_on_disk, paths)
+            self._report_disk_only(disk_results, groups)
         except Exception as e:
             logger.error(f"Deep scan failed: {e}", exc_info=True)
 

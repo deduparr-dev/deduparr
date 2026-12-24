@@ -57,7 +57,7 @@ On the maintainers' dev box a lab holds the real stack, reachable by name from t
 | qBittorrent | `http://deduparr-qbittorrent:8654` |
 
 - **Credentials** are in `/lab/creds.env` (`set -a; . /lab/creds.env; set +a`). They, and the name and email of the lab's Plex account, never appear in a commit, pull request, issue, comment or screenshot.
-- **Run Deduparr from the checkout** ([Local Development](#local-development)) with `MEDIA_DIR=/media`, on ports of its own: a dev stack may already be running. `/media` is the path every service reports, so every deletion stage runs for real. The lab's base fixtures and the way to sign in to Plex without a browser are in the box's private instructions (`~/.claude/CLAUDE.md`).
+- **Run Deduparr from the checkout** ([Local Development](#local-development)) on ports of its own: a dev stack may already be running. `/media` is the path every service reports, so every deletion stage runs for real. The lab's base fixtures and the way to sign in to Plex without a browser are in the box's private instructions (`~/.claude/CLAUDE.md`).
 - **Tests delete for real.** After each one, `python3 /lab/seed.py --restore` (about 30 s) puts back the files, the torrents and the *arr tracking and rescans both servers; `--verify` only checks. Restore removes anything else in `/media`, so keep nothing else there.
 - **Leave the services' settings alone**, and never add an indexer or download anything: production defaults plus a user's setup is what makes the results hold in production. A new fixture changes the base, which is the owner's call.
 - **Only use the server `deduparr-plex`**: the account sees others that are not part of the lab.
@@ -398,7 +398,7 @@ except ValueError as e:
 5. **Frontend API URL**: relative `/api` everywhere, proxied by nginx in production and by Vite (`VITE_PROXY_TARGET`) in development.
 6. **Processed sets are history**: when an item is duplicated again, the scan opens a new pending set. The Scan page and the Dashboard's counts leave them out; the Dashboard's activity lists them.
 7. **Deep scan only logs**: it reports duplicates the media server does not list, and creates no sets from them.
-8. **Deduparr sees media at the media server's paths**: the scan probes each file at exactly the path the media server reports (`media_server/file_probe.py`) and skips a group with a file it cannot find; only deletion also looks under `/media`. Check both before judging advice about mounts or paths.
+8. **Deduparr sees media at the media server's paths**: the scan probes each file at exactly the path the media server reports (`media_server/file_probe.py`) and skips a group with a file it cannot find; deletion looks nowhere else either.
 
 ## Status and Roadmap
 

@@ -43,7 +43,6 @@ class Settings(BaseSettings):
 
     # Paths
     config_dir: str = "/config"
-    media_dir: str = "/media"
 
     # Scheduler, until the schedule is saved in Settings (Automation)
     enable_scheduled_scans: bool = False

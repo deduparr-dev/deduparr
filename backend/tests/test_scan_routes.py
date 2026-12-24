@@ -685,7 +685,7 @@ async def test_delete_reports_a_file_it_could_not_find(
     assert data["success"] is False
     assert data["files_deleted"] == 0
     assert data["space_reclaimed"] == 0
-    assert "none of the files to keep is on disk" in data["errors"][0]
+    assert "a file to keep is not on disk" in data["errors"][0]
     await test_db.refresh(dup_set)
     assert dup_set.status == DuplicateStatus.PENDING
 
@@ -1135,7 +1135,7 @@ async def test_delete_all_dry_run_spans_every_pending_set(client, test_db, tmp_p
         await test_db.flush()
         drop = tmp_path / f"drop{n}.mkv"
         drop.write_bytes(b"d" * 1024)
-        (tmp_path / f"keep{n}.mkv").write_bytes(b"k" * 1024)
+        (tmp_path / f"keep{n}.mkv").write_bytes(b"k" * 2048)
         test_db.add_all(
             [
                 DuplicateFile(

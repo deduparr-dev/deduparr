@@ -151,7 +151,7 @@ async def _configure(test_db: AsyncSession) -> None:
     await test_db.commit()
 
 
-async def _find(test_db, torrents, file_path: str, file_size: int):
+async def _find(test_db, torrents, file_path: str, file_size: int, is_episode=False):
     await _configure(test_db)
 
     with patch("app.services.download.qbittorrent_service.Client") as client_class:
@@ -161,7 +161,7 @@ async def _find(test_db, torrents, file_path: str, file_size: int):
             t.files for t in torrents if t.hash == torrent_hash
         )
         return await QBittorrentService(test_db).find_item_by_file_path(
-            file_path, file_size
+            file_path, file_size, is_episode
         )
 
 
@@ -188,11 +188,18 @@ async def test_find_item_ignores_a_namesake_of_another_size(test_db):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "file_path, file_size, holds_other_videos",
-    [("/tv/Show.S01E01.mkv", 100, True), ("/movies/Movie.2020.mkv", 300, False)],
+    "file_path, file_size, is_episode, holds_other_videos",
+    [
+        ("/tv/Show.S01E01.mkv", 100, True, True),
+        ("/tv/special.16x10.mkv", 200, True, True),
+        ("/tv/Pair - One.mkv", 600, True, True),
+        ("/movies/Long.Film.mkv", 500, False, True),
+        ("/movies/Movie.2020.mkv", 300, False, False),
+        ("/tv/Show.S02E01.1080p.mkv", 700, True, False),
+    ],
 )
 async def test_find_item_says_when_the_torrent_holds_other_videos(
-    test_db, file_path, file_size, holds_other_videos
+    test_db, file_path, file_size, is_episode, holds_other_videos
 ):
     """A season pack holds other episodes; a movie's sample does not count."""
     torrents = [
@@ -203,17 +210,67 @@ async def test_find_item_says_when_the_torrent_holds_other_videos(
             ("Show.S01/Show.S01E02.mkv", 100),
         ),
         _torrent(
+            "pack named like an extra, with the numbers of its episodes in folders",
+            "/downloads",
+            ("Pack.S01E00-S01E01/Extra.Show.S01E00/special.16x10.mkv", 200),
+            ("Pack.S01E00-S01E01/Extra.Show.S01E01/episode.16x10.mkv", 60),
+        ),
+        _torrent(
+            "pack without numbers, with an episode named like an extra",
+            "/downloads",
+            ("Pair/Pair - One.mkv", 600),
+            ("Pair/Pair - Two - The Trailer.mkv", 400),
+        ),
+        _torrent(
+            "two films",
+            "/downloads",
+            ("Extraordinary.Films/Long/Long.Film.mkv", 500),
+            ("Extraordinary.Films/Short/Short.Film.mkv", 50),
+        ),
+        _torrent(
             "movie",
             "/downloads",
             ("Movie.2020/Movie.2020.mkv", 300),
-            ("Movie.2020/Sample/movie-sample.mkv", 3),
+            ("Movie.2020/Sample/clip-1280x720.mkv", 199),
             ("Movie.2020/Movie.2020.nfo", 1),
+        ),
+        _torrent(
+            "episode with its samples",
+            "/downloads",
+            ("Show.S02E01-S02E02/Show.S02E01.1080p.mkv", 700),
+            ("Show.S02E01-S02E02/Show.S02E01.Sample.mkv", 100),
+            ("Show.S02E01-S02E02/Sample/clip.mkv", 100),
         ),
     ]
 
-    result = await _find(test_db, torrents, file_path, file_size)
+    result = await _find(test_db, torrents, file_path, file_size, is_episode)
 
     assert result.holds_other_videos is holds_other_videos
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "number, other",
+    [
+        ("S01E02", "S01E01"),
+        ("S01E02", "S02E01"),
+        ("S01E10", "S01E1"),
+        ("S01E01", "S01E01-E02"),
+        ("S01E01-E02", "S01E02"),
+    ],
+)
+async def test_find_item_takes_no_other_episode_for_a_sample(test_db, number, other):
+    """An episode's title can have such a word too."""
+    pack = _torrent(
+        "pack",
+        "/downloads",
+        (f"Pair.S01E01-S02E01/Pair.{number}.mkv", 600),
+        (f"Pair.S01E01-S02E01/Pair.{other}.The.Trailer.mkv", 100),
+    )
+
+    result = await _find(test_db, [pack], f"/tv/Pair.{number}.mkv", 600, True)
+
+    assert result.holds_other_videos
 
 
 @pytest.mark.asyncio

@@ -4,6 +4,7 @@ Pytest configuration and shared fixtures
 
 import os
 import secrets
+import tempfile
 import time
 
 import pytest
@@ -18,8 +19,9 @@ from app.main import app
 from app.api.deps import get_db
 from app.services.shared.security import get_or_create_key_file, get_token_manager
 
-# Set a fixed encryption key for tests to ensure consistency
-os.environ["ENCRYPTION_KEY_FILE"] = "/tmp/deduparr_test_key"
+# A key file of this run's own, as some tests replace it
+_key_folder = tempfile.TemporaryDirectory()
+os.environ["ENCRYPTION_KEY_FILE"] = os.path.join(_key_folder.name, "key")
 
 # Let pytest-asyncio handle the event loop
 pytest_plugins = ("pytest_asyncio",)

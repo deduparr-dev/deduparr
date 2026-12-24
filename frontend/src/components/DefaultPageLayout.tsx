@@ -75,7 +75,7 @@ interface StatCardProps {
 
 export function StatCard({ title, value, subtitle, icon: Icon, trend, highlight }: StatCardProps) {
   return (
-    <Card className="p-4 md:p-6 hover:shadow-lg transition-shadow">
+    <Card data-testid={`stat-${title}`} className="p-4 md:p-6 hover:shadow-lg transition-shadow">
       <div className="flex items-start justify-between">
         <div className="flex-1">
           <p className="text-xs md:text-sm font-medium text-muted-foreground">{title}</p>

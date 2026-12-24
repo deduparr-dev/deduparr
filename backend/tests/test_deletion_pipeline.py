@@ -4,15 +4,19 @@ Tests for deletion pipeline
 
 import errno
 import os
+import shutil
+from itertools import zip_longest
+from pathlib import Path
 
 import pytest
-from unittest.mock import MagicMock, AsyncMock, patch
+from unittest.mock import MagicMock, AsyncMock, call, patch
 
 from app.core.config import settings
 from app.services.deletion.pipeline import DeletionPipeline
 from app.services.download.qbittorrent_service import TorrentMatch
 from jellyfin_apiclient_python.connection_manager import CONNECTION_STATE
 from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 from app.models import DuplicateSet, DuplicateFile, DeletionHistory
 from app.models.duplicate import MediaType, DuplicateStatus
@@ -671,7 +675,7 @@ async def test_disk_stage_removes_a_file_an_earlier_stage_only_claimed_to_delete
 
     history = DeletionHistory(duplicate_file_id=1, deleted_from_disk=True)
     await DeletionPipeline(test_db, dry_run=False)._stage_disk_removal(
-        str(leftover), history, str(leftover)
+        str(leftover), history, True
     )
 
     assert not leftover.exists()
@@ -679,14 +683,8 @@ async def test_disk_stage_removes_a_file_an_earlier_stage_only_claimed_to_delete
 
 
 @pytest.mark.asyncio
-async def test_disk_stage_cleans_up_beside_a_remapped_file(test_db, tmp_path):
-    """
-    Associated files are found where the file actually lived.
-
-    The media server reports a path this container cannot see, and the *arr
-    has already removed the file, so only the location resolved beforehand
-    leads to the leftovers.
-    """
+async def test_disk_stage_cleans_up_beside_a_file_the_arr_removed(test_db, tmp_path):
+    """The *arr removes the file only: what it leaves behind goes here."""
     movie_dir = tmp_path / "media" / "Movies" / "Avatar (2009)"
     movie_dir.mkdir(parents=True)
     leftovers = [movie_dir / "Avatar.nfo", movie_dir / "Avatar.srt"]
@@ -697,9 +695,7 @@ async def test_disk_stage_cleans_up_beside_a_remapped_file(test_db, tmp_path):
 
     history = DeletionHistory(duplicate_file_id=1, deleted_from_arr=True)
     await DeletionPipeline(test_db, dry_run=False)._stage_disk_removal(
-        "/plexdownloads/Movies/Avatar (2009)/Avatar.mkv",
-        history,
-        str(movie_dir / "Avatar.mkv"),
+        str(movie_dir / "Avatar.mkv"), history, True
     )
 
     assert not any(path.exists() for path in leftovers)
@@ -708,11 +704,8 @@ async def test_disk_stage_cleans_up_beside_a_remapped_file(test_db, tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_disk_stage_never_touches_a_same_named_file_elsewhere(
-    test_db, tmp_path, monkeypatch
-):
+async def test_disk_stage_never_touches_a_same_named_file_elsewhere(test_db, tmp_path):
     """Another show's S01E01.mkv is not a leftover of this one's."""
-    monkeypatch.setattr(settings, "media_dir", str(tmp_path))
     show_a = tmp_path / "tv" / "Show A" / "Season 1"
     show_b = tmp_path / "tv" / "Show B" / "Season 1"
     show_a.mkdir(parents=True)
@@ -723,11 +716,9 @@ async def test_disk_stage_never_touches_a_same_named_file_elsewhere(
     # Sonarr has already removed Show A's copy
     pipeline = DeletionPipeline(test_db, dry_run=False)
     gone = str(show_a / "S01E01.mkv")
-    located = pipeline._locate_file(gone, 1024)
     history = DeletionHistory(duplicate_file_id=1, deleted_from_arr=True)
-    await pipeline._stage_disk_removal(gone, history, located)
+    await pipeline._stage_disk_removal(gone, history, False)
 
-    assert located is None
     assert other_show.exists()
 
 
@@ -758,7 +749,7 @@ async def test_disk_stage_leaves_the_kept_version_and_its_files(test_db, tmp_pat
 
     history = DeletionHistory(duplicate_file_id=1)
     await DeletionPipeline(test_db, dry_run=False)._stage_disk_removal(
-        str(unwanted), history, str(unwanted)
+        str(unwanted), history, True
     )
 
     assert not unwanted.exists()
@@ -780,7 +771,7 @@ async def test_disk_stage_keeps_folders_another_video_still_uses(test_db, tmp_pa
 
     history = DeletionHistory(duplicate_file_id=1)
     await DeletionPipeline(test_db, dry_run=False)._stage_disk_removal(
-        str(unwanted), history, str(unwanted)
+        str(unwanted), history, True
     )
 
     assert not unwanted.exists()
@@ -804,13 +795,35 @@ async def test_disk_stage_removes_a_release_folder_with_its_last_video(
 
     history = DeletionHistory(duplicate_file_id=1)
     await DeletionPipeline(test_db, dry_run=dry_run)._stage_disk_removal(
-        str(video), history, str(video), str(library)
+        str(video), history, True, [str(library)]
     )
 
     assert release.exists() is dry_run
     assert video.exists() is dry_run
     assert (library / "Other (2021)").exists()
     assert history.deleted_from_disk is True
+
+
+@pytest.mark.asyncio
+async def test_disk_stage_does_not_read_a_linked_release_folder(
+    test_db, tmp_path, monkeypatch
+):
+    """It stays, and can lead to an archive of any size."""
+    video = tmp_path / "movies" / "Film" / "Film.mkv"
+    archive, extras = tmp_path / "archive", video.with_name("Extras")
+    for folder in (video.parent, archive):
+        folder.mkdir(parents=True)
+    video.touch()
+    extras.symlink_to(archive)
+    scandir = MagicMock(wraps=os.scandir)
+    monkeypatch.setattr(os, "scandir", scandir)
+
+    await DeletionPipeline(test_db, dry_run=False)._stage_disk_removal(
+        str(video), DeletionHistory(duplicate_file_id=1), True, [str(tmp_path)]
+    )
+
+    assert not video.exists()
+    assert call(str(extras)) not in scandir.call_args_list
 
 
 @pytest.mark.asyncio
@@ -827,33 +840,12 @@ async def test_disk_stage_reports_a_file_it_could_not_delete(
     monkeypatch.setattr(os, "remove", read_only)
     history = DeletionHistory(duplicate_file_id=1)
     await DeletionPipeline(test_db, dry_run=False)._stage_disk_removal(
-        str(video), history, str(video)
+        str(video), history, True
     )
 
     assert video.exists()
     assert history.deleted_from_disk is False
     assert "Read-only file system" in history.error
-
-
-@pytest.mark.asyncio
-async def test_locate_file_follows_a_remapped_mount(test_db, tmp_path, monkeypatch):
-    """
-    A path from another mount is found by its tail, at the size the server
-    reported, never by its name alone.
-    """
-    monkeypatch.setattr(settings, "media_dir", str(tmp_path))
-    wanted = tmp_path / "movies" / "Avatar (2009)" / "Avatar.mkv"
-    namesake = tmp_path / "movies" / "Avatar (2022)" / "Avatar.mkv"
-    for path in [wanted, namesake]:
-        path.parent.mkdir(parents=True)
-        path.write_bytes(b"x" * 10)
-    pipeline = DeletionPipeline(test_db, dry_run=False)
-
-    server_path = "/data/movies/Avatar (2009)/Avatar.mkv"
-    assert pipeline._locate_file(server_path, 10) == str(wanted)
-    # Same place, different file: the kept copy of another library, say
-    assert pipeline._locate_file(server_path, 11) is None
-    assert pipeline._locate_file("/data/movies/Gone (2001)/Avatar.mkv", 10) is None
 
 
 @pytest.mark.asyncio
@@ -873,9 +865,7 @@ async def test_qbit_stage_leaves_a_torrent_that_holds_other_videos(
     ]
     history = DeletionHistory(duplicate_file_id=unwanted.id)
 
-    assert (
-        await pipeline._stage_qbittorrent_removal(unwanted, history, None, kept) is None
-    )
+    assert await pipeline._stage_qbittorrent_removal(unwanted, history, [kept]) is None
     pipeline.qbit_service.remove_item.assert_not_awaited()
     assert history.deleted_from_qbit is True
 
@@ -898,7 +888,7 @@ async def test_qbit_stage_removes_the_torrent_when_the_kept_file_has_its_own(
     history = DeletionHistory(duplicate_file_id=unwanted.id)
 
     assert (
-        await pipeline._stage_qbittorrent_removal(unwanted, history, None, kept)
+        await pipeline._stage_qbittorrent_removal(unwanted, history, [kept])
         == "unwanted"
     )
     pipeline.qbit_service.remove_item.assert_awaited_once_with(
@@ -918,13 +908,14 @@ async def test_qbit_stage_leaves_the_torrent_of_the_kept_file(
     pipeline = DeletionPipeline(test_db, dry_run=False)
     pipeline.qbit_service = AsyncMock()
     pipeline.qbit_service.find_item_by_file_path.return_value = TorrentMatch(
-        hash="kept", count=1, holds_other_videos=False
+        hash="kept",
+        count=1,
+        holds_other_videos=False,
+        files=((kept.file_path, kept.file_size),),
     )
     history = DeletionHistory(duplicate_file_id=unwanted.id)
 
-    assert (
-        await pipeline._stage_qbittorrent_removal(unwanted, history, None, kept) is None
-    )
+    assert await pipeline._stage_qbittorrent_removal(unwanted, history, [kept]) is None
     pipeline.qbit_service.remove_item.assert_not_awaited()
     assert history.deleted_from_qbit is True
 
@@ -974,8 +965,411 @@ async def test_delete_set_deletes_nothing_once_its_kept_file_is_gone(
 
     assert last.exists()
     assert outcome.files_deleted == 0
-    assert "none of the files to keep is on disk" in outcome.errors[0]
+    assert "a file to keep is not on disk" in outcome.errors[0]
     assert dup_set.status == DuplicateStatus.PENDING
+
+
+@pytest.fixture
+def set_of(create_duplicate_set, create_duplicate_file):
+    """A set of files that exist, each marked Keep or not"""
+
+    async def _create(files: dict[Path, bool], sizes: tuple[int, ...] = ()) -> int:
+        dup_set = await create_duplicate_set(media_server="disk")
+        for (path, keep), size in zip_longest(files.items(), sizes):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"x" * size if size else os.fsencode(path))
+            await create_duplicate_file(
+                dup_set.id,
+                file_path=str(path),
+                file_size=path.stat().st_size,
+                keep=keep,
+            )
+        return dup_set.id
+
+    return _create
+
+
+@pytest.fixture
+def linked(tmp_path: Path) -> Path:
+    """A library folder that is reached through a link"""
+    (tmp_path / "disk").mkdir()
+    (tmp_path / "library").symlink_to("disk")
+    return tmp_path / "library"
+
+
+@pytest.fixture
+def seeding(test_db: AsyncSession, tmp_path: Path):
+    """qBittorrent's client, with a torrent of these files and their sizes"""
+    password = encrypt_test_password("adminpass")
+    for key, value in (("url", "http://q"), ("username", "a"), ("password", password)):
+        test_db.add(Config(key=f"qbittorrent_{key}", value=value))
+
+    with patch("app.services.download.qbittorrent_service.Client") as client_class:
+        client = client_class.return_value
+
+        def _seed(files: dict[str, int]) -> MagicMock:
+            seeded = [MagicMock(size=size) for size in files.values()]
+            for file, name in zip(seeded, files):
+                file.name = name
+            client.torrents_files.return_value = seeded
+            client.torrents_info.return_value = [
+                MagicMock(hash="torrent", save_path=str(tmp_path / "dl"))
+            ]
+            return client
+
+        yield _seed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "path, moved_to, link, has_subtitles",
+    [
+        ("Film.divx", "disk2/Film.divx", os.symlink, True),
+        ("disk2/Film.divx", "Film-1", os.symlink, False),
+        ("disk2/Film.divx", "Extras/link/Film.divx", os.symlink, False),
+        ("Extras/link/Film.divx", "disk2/Film.divx", os.symlink, False),
+        ("link/Film.divx", "disk2/Film.divx", os.symlink, False),
+        # A hardlink stands for a second mount of a folder in Extras
+        ("disk2/Film.divx", "Extras/Film.divx", os.link, False),
+    ],
+)
+async def test_delete_set_leaves_a_kept_link_and_its_file(
+    test_db: AsyncSession, set_of, linked: Path, path, moved_to, link, has_subtitles
+) -> None:
+    """Neither looks like a video to is_video_file()."""
+    unwanted, kept, subtitles = (linked / n for n in ("Film.mkv", path, "Film.srt"))
+    subtitles.write_text("x")
+    best, moved = linked / "4K" / "Film.mkv", linked / moved_to
+    for folder in ("Extras", "Show", "disk2"):
+        (linked / folder).mkdir()
+    (linked / "Extras" / "link").symlink_to("../Show")
+    (linked / "Show" / "HD").mkdir()
+    (linked / "link").symlink_to("Extras/link/HD")
+    set_id = await set_of({best: True, kept: True, unwanted: False})
+    kept.replace(moved)
+    link(moved, kept)
+    pipeline = DeletionPipeline(test_db, dry_run=False)
+    pipeline._library_roots["disk"] = [str(linked.parent)]
+
+    await pipeline.delete_set(await _with_files(test_db, set_id))
+
+    assert [p.exists() for p in (unwanted, kept, moved)] == [False, True, True]
+    assert subtitles.exists() is has_subtitles
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "kept_in, link_to, libraries, sample_stays",
+    [
+        ("Extras", None, [".."], False),
+        ("link", "Extras", [".."], False),
+        ("Extras/link", "../Show", [".."], False),
+        ("Show", None, ["."], True),
+        ("Show", None, ["..", "../disk"], True),
+        ("Show", None, ["..", "../disk/Extras"], False),
+        ("Show", None, ["..", "../disk/Extras/Shows"], False),
+        ("Show", None, ["..", "../tv"], False),
+        # A link stands for a second mount
+        ("Show", None, ["..", "../lib"], False),
+        ("Show", None, ["../lib"], True),
+        ("Show", None, [], True),
+    ],
+)
+async def test_delete_set_leaves_a_series_named_like_a_release_folder(
+    test_db, set_of, tmp_path, linked, kept_in, link_to, libraries, sample_stays
+) -> None:
+    """
+    Beside a loose file, "Extras" can hold the copy to keep, also when the kept
+    path leads there or away from there through a link, or be another series.
+    A server that does not answer lists no libraries. "Sample" is never one.
+    """
+    for folder in ("Extras/Shows", "Sample", "Show"):
+        (linked / folder).mkdir(parents=True)
+    other = linked / "Extras" / "S01E02.mkv"
+    other.write_text("x")
+    (tmp_path / "tv").symlink_to("disk/Extras")
+    (tmp_path / "lib").mkdir()
+    (linked / "Extras" / "mount").symlink_to("../../lib")
+    if link_to:
+        (linked / kept_in).symlink_to(link_to)
+    kept = tmp_path / "disk" / kept_in / "S01E01.mkv"
+    loose = linked / "S01E01.mkv"
+    set_id = await set_of({kept: True, loose: False})
+    pipeline = DeletionPipeline(test_db, dry_run=False)
+    pipeline._library_roots = {
+        "disk": [os.path.normpath(linked / library) for library in libraries],
+        "another server": [str(tmp_path)],
+    }
+
+    await pipeline.delete_set(await _with_files(test_db, set_id))
+
+    assert [p.exists() for p in (loose, kept, other)] == [False, True, True]
+    assert (linked / "Sample").exists() is sample_stays
+
+
+@pytest.mark.asyncio
+async def test_delete_set_leaves_an_emptied_folder_that_the_kept_path_runs_over(
+    test_db: AsyncSession, set_of, tmp_path: Path
+) -> None:
+    kept, unwanted = tmp_path / "Film.mkv", tmp_path / "SD" / "Film.mkv"
+    set_id = await set_of({kept: True, unwanted: False})
+    kept.rename(tmp_path / "HD.mkv")
+    (tmp_path / "current").symlink_to("SD")
+    kept.symlink_to("current/../HD.mkv")
+    pipeline = DeletionPipeline(test_db, dry_run=False)
+    pipeline._library_roots["disk"] = [str(tmp_path)]
+
+    await pipeline.delete_set(await _with_files(test_db, set_id))
+
+    assert (unwanted.exists(), kept.exists()) == (False, True)
+
+
+@pytest.mark.asyncio
+async def test_delete_set_leaves_an_emptied_library_that_a_link_leads_to(
+    test_db: AsyncSession, set_of, tmp_path: Path, linked: Path
+) -> None:
+    library = tmp_path / "disk" / "Movies"
+    kept, unwanted = tmp_path / "Film.mkv", linked / "Movies" / "Film" / "Film.mkv"
+    set_id = await set_of({kept: True, unwanted: False})
+    pipeline = DeletionPipeline(test_db, dry_run=False)
+    # The server can list a folder that Deduparr does not see
+    folders = (tmp_path, tmp_path / "gone", library)
+    pipeline._library_roots["disk"] = [str(folder) for folder in folders]
+
+    await pipeline.delete_set(await _with_files(test_db, set_id))
+
+    assert library.exists() and not unwanted.parent.exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "files, torrent, removed",
+    [
+        # The copy has the name and size of the second kept file
+        ({"2160p.mkv": 9, "1080p.mkv": 4, "disk2/1080p.mkv": 4}, {"1080p.mkv": 4}, 0),
+        # The *arr renamed the kept file on import: only the copy has its old name
+        ({"Film (2020).mkv": 4, "Film-GRP.mkv": 4}, {"Film-GRP.mkv": 4}, 0),
+        # And in one torrent with the copy, with an extension Deduparr does not know
+        ({"Film.divx": 9, "SD.mkv": 4}, {"HD.divx": 9, "SD.mkv": 4}, 0),
+        # Both are the torrent's own files, and the kept one was edited since
+        (
+            {"Best.mkv": 10, "link/HD.divx": 9, "link/SD.mkv": 4},
+            {"HD.divx": 8, "SD.mkv": 4},
+            0,
+        ),
+        ({"2160p.mkv": 9, "720p.mkv": 4}, {"720p.mkv": 4}, 1),
+    ],
+)
+async def test_delete_set_leaves_the_torrent_of_every_kept_file(
+    test_db: AsyncSession, set_of, seeding, tmp_path: Path, files, torrent, removed
+) -> None:
+    client = seeding(torrent)
+    (tmp_path / "dl").mkdir()
+    (tmp_path / "link").symlink_to("dl")
+    *kept, unwanted = [tmp_path / name for name in files]
+    set_id = await set_of(
+        {**dict.fromkeys(kept, True), unwanted: False}, tuple(files.values())
+    )
+
+    outcome = await DeletionPipeline(test_db, dry_run=False).delete_set(
+        await _with_files(test_db, set_id)
+    )
+
+    assert client.torrents_delete.call_count == removed
+    assert (outcome.files_deleted, outcome.errors) == (1, [])
+    assert not unwanted.exists() and all(path.exists() for path in kept)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "media_type, removed", [(MediaType.EPISODE, 0), (MediaType.MOVIE, 1)]
+)
+async def test_delete_set_takes_a_short_episode_for_no_extra(
+    test_db: AsyncSession, set_of, seeding, tmp_path: Path, media_type, removed
+) -> None:
+    """The extras of a film can be numbered."""
+    client = seeding({"Pair 1.mkv": 6, "Trailer 2.mkv": 1})
+    files = {tmp_path / "Pair 1080p.mkv": True, tmp_path / "Pair 1.mkv": False}
+    dup_set = await _with_files(test_db, await set_of(files, (9, 6)))
+    dup_set.media_type = media_type
+
+    await DeletionPipeline(test_db, dry_run=False).delete_set(dup_set)
+
+    assert client.torrents_delete.call_count == removed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "change, problem",
+    [
+        ("rename", "is not on disk as the scan found it"),
+        ("swap", "is not on disk as the scan found it"),
+        ("link the folder", "is at its path now"),
+        ("link the file", "is at its path now"),
+    ],
+)
+async def test_delete_set_leaves_a_kept_file_that_is_where_another_was(
+    test_db: AsyncSession, set_of, seeding, tmp_path: Path, change: str, problem: str
+) -> None:
+    client = seeding({"Film.mkv": 7})
+    best, good, bad = (tmp_path / name / "Film.mkv" for name in ("best", "good", "bad"))
+    # Only a swap is told by the sizes
+    sizes = (9, 8 if change == "swap" else 7, 7)
+    set_id = await set_of({best: True, good: True, bad: False}, sizes)
+    kept = good.stat().st_ino
+    if change == "swap":
+        bad.replace(tmp_path / "bad.mkv")
+    good.replace(bad)
+    if change == "swap":
+        (tmp_path / "bad.mkv").replace(good)
+    elif change == "link the folder":
+        good.parent.rmdir()
+        good.parent.symlink_to(bad.parent)
+    elif change == "link the file":
+        good.symlink_to(bad)
+
+    outcome = await DeletionPipeline(test_db, dry_run=False).delete_set(
+        await _with_files(test_db, set_id)
+    )
+
+    assert bad.exists() and bad.stat().st_ino == kept
+    client.torrents_delete.assert_not_called()
+    assert problem in outcome.errors[0]
+
+
+def _link_twice(unwanted: Path, kept: Path) -> None:
+    (kept.parent / "current.mkv").symlink_to(unwanted)
+    kept.symlink_to("current.mkv")
+
+
+def _link_folder(unwanted: Path, kept: Path) -> None:
+    kept.parent.rmdir()
+    kept.parent.symlink_to(unwanted.parent)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "name, link, is_link, stays",
+    [
+        ("disk2/Film.mkv", os.symlink, False, True),
+        ("disk2/Film.mkv", os.symlink, True, True),
+        ("disk2/Film.mkv", _link_twice, False, True),
+        ("disk2/Film.mkv", _link_folder, True, True),
+        # The data stays when one of two hardlinks goes
+        ("Film 1080p.mkv", os.link, False, False),
+        ("disk2/Film.mkv", os.link, False, False),
+    ],
+)
+async def test_delete_set_leaves_a_kept_file_that_is_listed_twice(
+    test_db: AsyncSession, set_of, tmp_path: Path, name, link, is_link, stays
+) -> None:
+    unwanted, kept = tmp_path / "Film.mkv", tmp_path / name
+    unwanted.touch()
+    if is_link:
+        unwanted.rename(tmp_path / "Film.4K.mkv")
+        unwanted.symlink_to("Film.4K.mkv")
+    kept.parent.mkdir(exist_ok=True)
+    if not kept.exists():
+        link(unwanted, kept)
+    set_id = await set_of({kept: True, unwanted: False}, (7, 7))
+
+    await DeletionPipeline(test_db, dry_run=False).delete_set(
+        await _with_files(test_db, set_id)
+    )
+
+    assert (unwanted.exists(), kept.exists()) == (stays, True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("listed", ["Caf\u00e9.mkv", "Cafe\u0301.mkv", "CAF\u00c9.mkv"])
+async def test_delete_set_leaves_a_kept_file_that_is_one_entry_under_two_names(
+    test_db: AsyncSession,
+    set_of,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    listed: str,
+) -> None:
+    """As on a mount that ignores case, or how an accent is written."""
+    unwanted, kept = tmp_path / "Caf\u00e9.mkv", tmp_path / "Cafe\u0301.mkv"
+    unwanted.touch()
+    if not kept.exists():
+        kept.hardlink_to(unwanted)
+    monkeypatch.setattr(os, "listdir", lambda folder: [listed])
+    set_id = await set_of({kept: True, unwanted: False}, (7, 7))
+
+    await DeletionPipeline(test_db, dry_run=False).delete_set(
+        await _with_files(test_db, set_id)
+    )
+
+    assert unwanted.exists()
+
+
+@pytest.mark.asyncio
+async def test_delete_set_looks_for_the_kept_file_before_every_file(
+    test_db: AsyncSession, set_of, seeding, tmp_path: Path
+) -> None:
+    """A set can take minutes: it is renamed while the first file is deleted."""
+    client = seeding({"second.mkv": 7})
+    kept, first, second = (tmp_path / f"{n}.mkv" for n in ("kept", "first", "second"))
+    set_id = await set_of({kept: True, first: False, second: False}, (9, 8, 7))
+    inode, torrents = kept.stat().st_ino, client.torrents_info.return_value
+
+    def rename() -> list[MagicMock]:
+        if kept.exists():
+            kept.replace(second)
+        return torrents
+
+    client.torrents_info.side_effect = rename
+    outcome = await DeletionPipeline(test_db, dry_run=False).delete_set(
+        await _with_files(test_db, set_id)
+    )
+
+    assert second.stat().st_ino == inode
+    client.torrents_delete.assert_not_called()
+    assert (outcome.files_deleted, len(outcome.errors)) == (1, 1)
+
+
+@pytest.mark.asyncio
+async def test_delete_set_does_not_take_the_kept_file_for_a_missing_one(
+    test_db: AsyncSession, set_of, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The missing file's path ends in the kept one's; nothing says who removed it."""
+    # The setting is gone. Deletion searched its folder for a missing file
+    monkeypatch.setitem(vars(settings), "media_dir", str(tmp_path))
+    kept, gone = (tmp_path / f"{d}/Film.mkv" for d in ("movies", "disk2/movies"))
+    set_id = await set_of({kept: True, gone: False}, (4, 4))
+    shutil.rmtree(gone.parent)
+
+    pipeline = DeletionPipeline(test_db, dry_run=False)
+    pipeline._library_roots["disk"] = [str(kept.parent)]
+
+    dup_set = await _with_files(test_db, set_id)
+    outcome = await pipeline.delete_set(dup_set)
+
+    assert kept.exists()
+    assert "File not found for deletion" in outcome.errors[0]
+    assert dup_set.status == DuplicateStatus.PENDING
+
+
+@pytest.mark.asyncio
+async def test_delete_set_does_not_take_the_kept_file_for_one_the_other_set_deleted(
+    test_db: AsyncSession, set_of, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Plex and Jellyfin list the same copies; one path ends in the other."""
+    monkeypatch.setitem(vars(settings), "media_dir", str(tmp_path))
+    kept, unwanted = (tmp_path / f"{d}/Film.mkv" for d in ("movies", "disk2/movies"))
+    files = {kept: True, unwanted: False}
+    set_ids = [await set_of(files, (4, 4)) for _ in range(2)]
+
+    outcomes = [
+        await DeletionPipeline(test_db, dry_run=False).delete_set(
+            await _with_files(test_db, set_id)
+        )
+        for set_id in set_ids
+    ]
+
+    assert [(o.files_deleted, o.errors) for o in outcomes] == [(1, []), (0, [])]
+    assert kept.exists()
 
 
 @pytest.mark.asyncio
@@ -1355,30 +1749,21 @@ async def _split_movie(test_db, create_duplicate_set, create_duplicate_file, roo
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("server_mount", [None, "/data"])
 async def test_deleting_the_last_title_in_a_library_folder_keeps_the_folder(
-    test_db,
-    create_duplicate_set,
-    create_duplicate_file,
-    tmp_path,
-    monkeypatch,
-    server_mount,
+    test_db, create_duplicate_set, create_duplicate_file, tmp_path, monkeypatch
 ):
     """
     The copy's own folder goes, its library folder stays: Radarr, Sonarr and
-    the media server still point at it. The server may mount the media
-    somewhere else than this container does.
+    the media server still point at it.
     """
-    monkeypatch.setattr(settings, "media_dir", str(tmp_path))
     dup_set, kept, dropped = await _split_movie(
         test_db, create_duplicate_set, create_duplicate_file, tmp_path
     )
-    mount = server_mount or str(tmp_path)
-    for file in dup_set.files:
-        file.file_path = file.file_path.replace(str(tmp_path), mount)
     server = AsyncMock()
     server.get_libraries.return_value = [{"title": "Movies"}]
-    server.get_library_paths.return_value = [f"{mount}/movies", f"{mount}/movies-4k"]
+    server.get_library_paths.return_value = [
+        str(tmp_path / folder) for folder in ("", "movies", "movies-4k")
+    ]
     monkeypatch.setattr(
         "app.services.deletion.pipeline.get_media_server",
         AsyncMock(return_value=server),

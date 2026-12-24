@@ -8,7 +8,6 @@ Extended tests for deletion pipeline:
 import pytest
 from unittest.mock import AsyncMock, MagicMock, patch
 
-from app.core.config import settings
 from app.services.deletion.pipeline import DeletionPipeline
 from app.models import DeletionHistory, DuplicateFile, DuplicateSet
 from app.models.duplicate import MediaType, DuplicateStatus
@@ -252,20 +251,17 @@ async def test_path_agnostic_sonarr_matching(
 
 
 @pytest.mark.asyncio
-async def test_remapped_movie_deletion_cleans_up_and_spares_the_kept_file(
+async def test_movie_deletion_cleans_up_and_spares_the_kept_file(
     test_db,
     setup_configs,
     create_duplicate_set,
     create_duplicate_file,
     tmp_path,
-    monkeypatch,
 ):
     """
-    Plex reports /plex/..., this container mounts the library at the media
-    directory. Radarr deletes the file, and the leftovers beside it go too,
-    while the kept version in the same folder stays.
+    Radarr deletes the file, and the leftovers beside it go too, while the kept
+    version in the same folder stays.
     """
-    monkeypatch.setattr(settings, "media_dir", str(tmp_path))
     movie_dir = tmp_path / "Movies" / "Avatar (2009)"
     movie_dir.mkdir(parents=True)
     unwanted = movie_dir / "Avatar.mkv"
@@ -275,17 +271,18 @@ async def test_remapped_movie_deletion_cleans_up_and_spares_the_kept_file(
         path.write_text("x")
     kept = movie_dir / "Avatar 1080p.mkv"
     kept.write_bytes(b"x" * 20)
+    (movie_dir / "link.srt").symlink_to("gone.srt")
 
     dup_set = await create_duplicate_set(title="Avatar")
     await create_duplicate_file(
         dup_set.id,
-        file_path="/plex/Movies/Avatar (2009)/Avatar 1080p.mkv",
+        file_path=str(kept),
         file_size=20,
         keep=True,
     )
     dup_file = await create_duplicate_file(
         dup_set.id,
-        file_path="/plex/Movies/Avatar (2009)/Avatar.mkv",
+        file_path=str(unwanted),
         file_size=10,
         keep=False,
     )
@@ -509,7 +506,7 @@ async def test_special_characters_in_filenames(test_db, tmp_path):
 
     history = DeletionHistory(duplicate_file_id=1)
     await DeletionPipeline(test_db, dry_run=False)._stage_disk_removal(
-        str(main), history, str(main)
+        str(main), history, True
     )
 
     assert not main.exists()

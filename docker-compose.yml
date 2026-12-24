@@ -15,8 +15,6 @@ services:
       # ENABLE_SCHEDULED_DELETION apply
       - ENABLE_SCHEDULED_SCANS=${ENABLE_SCHEDULED_SCANS:-false}
       - SCAN_INTERVAL_HOURS=${SCAN_INTERVAL_HOURS:-24}
-      # Optional: Override media directory if auto-detection doesn't work
-      # - MEDIA_DIR=/same-path-as-plex-uses
     volumes:
       - ${CONFIG_PATH:-./config}:/config
       - ${DATA_PATH:-./data}:/app/data:rw

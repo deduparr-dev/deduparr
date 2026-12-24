@@ -223,8 +223,8 @@ this:
 
 ```mermaid
 flowchart TD
-    Set["Delete a duplicate set"] --> Kept{"Is a kept file on disk?"}
-    Kept -->|"No: delete nothing"| Pending["Report an error,<br/>the set stays PENDING for a retry"]
+    Set["Delete a duplicate set"] --> Kept{"Before each file: is every kept file on disk<br/>as scanned, and not at the path of this one?"}
+    Kept -->|"No: leave the file"| Pending["Report an error,<br/>the set stays PENDING for a retry"]
     Kept -->|Yes| Stages
 
     subgraph Stages["For each file not kept and not deleted yet"]
@@ -247,12 +247,15 @@ a change of what to keep is refused until the run is done.
 
 1. `deleted_from_arr`: delete through Radarr/Sonarr, which removes the file
 2. `deleted_from_qbit`: remove the torrent holding the file, with its data -
-   unless it is the kept file's torrent, or holds other videos (a season pack)
+   unless it holds other videos (a season pack), or a kept file, by its path or,
+   as the *arr can rename a file on import, by its size
 3. `deleted_from_disk`: delete the file if still on disk, then the side files
    named after it (.nfo, subtitles, artwork), and the release's
    Sample/Subs/Proof/Extras folders once no other video shares the directory,
    then the folders left empty - up to the library folder the media server
-   reports, never it, and none when the server cannot list its libraries
+   reports, never it, and none when the server cannot list its libraries. An
+   Extras folder in the library folder itself is a series and stays, as does one
+   with a kept file in it
 4. `media_server_refreshed`: refresh the item on the server that reported it.
    Every other configured server is told the file's path is gone, as Plex and
    Jellyfin over the same media both list it, as a duplicate or as an item of
@@ -268,16 +271,17 @@ folder cannot be imported, nor one in a folder that no path mapping or root
 folder of the *arr covers; it is never moved, and the result says so.
 
 Plex and Jellyfin list the same files as two sets, each with its own choice of
-what to keep. So a set deletes nothing unless a file it keeps is on disk, a keep
-toggle reaches the same file in the other server's pending set, and a file both
-list counts once. A file the other set already deleted is not an error, and a
+what to keep. So a file is only deleted while every file its set keeps is on disk
+with the size the scan saw, and none of them is at its path through a link. A keep
+toggle reaches the same file in the other server's pending set, and a file both list
+counts once. A file the other set already deleted is not an error, and a
 hardlink frees nothing while another link stays, so a set reports what it really
 reclaimed.
 
 A file is only ever identified by more than its name, since other titles share
-names like `S01E01.mkv`: on disk by the media server's path, or that path's
-tail under the media directory at the reported size; in qBittorrent by full
-path, or by name and size. A file counts as deleted only once it is gone from
+names like `S01E01.mkv`: on disk only by the media server's path, as a scan
+leaves out a title with a file that is not there; in qBittorrent by full path,
+or by name and size. A file counts as deleted only once it is gone from
 disk; anything less is an error and the set stays pending for a retry. The
 dashboard counts deletions the same way (`DeletionHistory.is_complete`).
 

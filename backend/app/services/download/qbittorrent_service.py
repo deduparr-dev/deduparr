@@ -9,10 +9,11 @@ event loop.
 import asyncio
 import logging
 import os
+import re
 from contextlib import suppress
 from typing import Dict, NamedTuple, Optional
 
-from qbittorrentapi import APIConnectionError, Client, LoginFailed
+from qbittorrentapi import APIConnectionError, Client, LoginFailed, TorrentFile
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.services.media_server.file_probe import is_sample_file, is_video_file
@@ -28,10 +29,30 @@ class TorrentMatch(NamedTuple):
     count: int
     # Another feature-length video is in the same torrent, as in a season pack
     holds_other_videos: bool
+    # The path and size of every file in the torrent
+    files: tuple[tuple[str, int], ...] = ()
 
 
 def _normalized_name(path: str) -> str:
     return os.path.basename(path).lower().replace(" ", ".")
+
+
+def _is_sample(file: TorrentFile, video: TorrentFile, is_episode: bool) -> bool:
+    """
+    Whether a torrent's file is a sample or an extra of a video beside it.
+
+    Its name says so, but an episode's title can have such a word too, or the
+    series: another episode has other numbers, or about the same size.
+    """
+    # The name of a folder they share says nothing about it
+    own = file.name[len(os.path.commonpath([file.name, video.name])) :]
+    numbers = re.findall(r"\d+", own)
+    video_numbers = re.findall(r"\d+", os.path.basename(video.name))
+    return (
+        is_sample_file(own)
+        and file.size < video.size * 2 / 3
+        and (not is_episode or numbers == video_numbers[: len(numbers)])
+    )
 
 
 class QBittorrentService(BaseExternalService):
@@ -67,7 +88,7 @@ class QBittorrentService(BaseExternalService):
             raise ValueError(f"qBittorrent connection failed: {e}")
 
     async def find_item_by_file_path(
-        self, file_path: str, file_size: int
+        self, file_path: str, file_size: int, is_episode: bool = False
     ) -> Optional[TorrentMatch]:
         """
         Find the torrent holding a file.
@@ -80,6 +101,7 @@ class QBittorrentService(BaseExternalService):
         Args:
             file_path: Path to the file, as the media server or this container sees it
             file_size: Its size in bytes
+            is_episode: Whether the torrent can be a season pack
         """
         client = await self._get_client()
         wanted_name = _normalized_name(file_path)
@@ -103,25 +125,28 @@ class QBittorrentService(BaseExternalService):
                     None,
                 )
                 if found is not None:
-                    holders.append((torrent.hash, files, found))
+                    holders.append((torrent, files, found))
 
             if not holders:
                 logger.info(f"No torrent holds {file_path}")
                 return None
 
-            torrent_hash, files, found = holders[0]
+            torrent, files, found = holders[0]
             logger.info(
-                f"Torrent {torrent_hash} holds {file_path} "
+                f"Torrent {torrent.hash} holds {file_path} "
                 f"({len(holders)} torrent(s) in total)"
             )
             return TorrentMatch(
-                hash=torrent_hash,
+                hash=torrent.hash,
                 count=len(holders),
                 holds_other_videos=any(
                     f is not found
                     and is_video_file(f.name)
-                    and not is_sample_file(f.name)
+                    and not _is_sample(f, found, is_episode)
                     for f in files
+                ),
+                files=tuple(
+                    (os.path.join(torrent.save_path, f.name), f.size) for f in files
                 ),
             )
         except Exception as e:

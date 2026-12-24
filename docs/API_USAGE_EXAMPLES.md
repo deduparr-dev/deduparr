@@ -301,7 +301,7 @@ The deletion endpoint returns errors in the response:
   "files_deleted": 1,
   "space_reclaimed": 2147483648,
   "errors": [
-    "Failed to delete /movies/SomeFile.mkv: File not found for deletion (checked its path and /media): /movies/SomeFile.mkv"
+    "Failed to delete /movies/SomeFile.mkv: File not found for deletion: /movies/SomeFile.mkv"
   ]
 }
 ```

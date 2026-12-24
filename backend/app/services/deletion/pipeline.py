@@ -454,8 +454,10 @@ class DeletionPipeline:
             await self.db.commit()
 
         except Exception as e:
-            logger.error(f"Deletion stage failed, attempting rollback: {e}")
-            await self._rollback_deletion(history, item_hash, arr_type, file_path)
+            # A dry run removed nothing, and its history was never saved
+            if not self.dry_run:
+                logger.error(f"Deletion stage failed, attempting rollback: {e}")
+                await self._rollback_deletion(history, item_hash, arr_type, file_path)
             raise
 
     @staticmethod

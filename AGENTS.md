@@ -280,7 +280,8 @@ cd backend
 python -m venv venv
 source venv/bin/activate
 pip install -r requirements.txt
-export DATABASE_URL="sqlite:///$PWD/deduparr.db"  # the default, /config/deduparr.db, needs root
+# The defaults, /config/deduparr.db and /app/data/.encryption_key, need root
+export DATABASE_URL="sqlite:///$PWD/deduparr.db" ENCRYPTION_KEY_FILE="$PWD/.encryption_key"
 python -m app.main
 
 # Frontend (port 3000)

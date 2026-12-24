@@ -2,11 +2,30 @@
 Tests for the email service
 """
 
-import pytest
-from unittest.mock import MagicMock, patch
+import asyncio
 import smtplib
+import threading
+from html import escape
+from unittest.mock import DEFAULT, MagicMock, patch
 
+import pytest
+from jellyfin_apiclient_python.connection_manager import CONNECTION_STATE
+from sqlalchemy import update
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from app.models import Config
+from app.services.deletion.scheduled import ScheduledDeletionService
+from app.services.media_server import MediaServerType, save_selected_libraries
+from app.services.notifications.email import send_scan_complete_email
 from app.services.notifications.service import EmailService
+from app.services.scan.runner import ScanTotals
+from app.services.scheduler import ScanScheduler
+from tests.conftest import encrypt_test_password
+
+SKIPPED = (
+    "could not read everything. "
+    "Skipped: • Jellyfin: No Jellyfin server answered at http://jellyfin."
+)
 
 
 @pytest.fixture
@@ -121,7 +140,7 @@ def test_send_email_success(mock_smtp, email_service):
     assert error is None
 
     # Verify SMTP calls
-    mock_smtp.assert_called_once_with("smtp.example.com", 587)
+    mock_smtp.assert_called_once_with("smtp.example.com", 587, timeout=30)
     mock_server.starttls.assert_called_once()
     mock_server.login.assert_called_once_with("test@example.com", "test_password")
     mock_server.send_message.assert_called_once()
@@ -225,76 +244,6 @@ def test_send_test_email(mock_smtp, email_service):
 
 
 @patch("smtplib.SMTP")
-def test_send_scan_complete_notification(mock_smtp, email_service):
-    """Test sending scan complete notification"""
-    mock_server = MagicMock()
-    mock_smtp.return_value.__enter__.return_value = mock_server
-
-    # Send notification
-    success = email_service.send_scan_complete_notification(
-        to_email="user@example.com",
-        duplicates_found=42,
-        files_deleted=15,
-        space_freed="15.2 GB",
-        dashboard_url="https://deduparr.com/dashboard",
-    )
-
-    # Verify
-    assert success is True
-    mock_server.send_message.assert_called_once()
-
-
-@patch("smtplib.SMTP")
-def test_send_scan_complete_notification_without_url(mock_smtp, email_service):
-    """Test scan notification without dashboard URL"""
-    mock_server = MagicMock()
-    mock_smtp.return_value.__enter__.return_value = mock_server
-
-    # Send notification without URL
-    success = email_service.send_scan_complete_notification(
-        to_email="user@example.com",
-        duplicates_found=10,
-        files_deleted=5,
-        space_freed="2.5 GB",
-        dashboard_url=None,
-    )
-
-    assert success is True
-
-
-@patch("smtplib.SMTP")
-def test_send_error_notification(mock_smtp, email_service):
-    """Test sending error notification"""
-    mock_server = MagicMock()
-    mock_smtp.return_value.__enter__.return_value = mock_server
-
-    # Send error notification
-    success = email_service.send_error_notification(
-        to_email="admin@example.com",
-        error_message="Database connection failed",
-        error_details="Connection timeout after 30 seconds",
-    )
-
-    # Verify
-    assert success is True
-    mock_server.send_message.assert_called_once()
-
-
-@patch("smtplib.SMTP")
-def test_send_error_notification_without_details(mock_smtp, email_service):
-    """Test error notification without details"""
-    mock_server = MagicMock()
-    mock_smtp.return_value.__enter__.return_value = mock_server
-
-    # Send error notification without details
-    success = email_service.send_error_notification(
-        to_email="admin@example.com", error_message="Unknown error occurred"
-    )
-
-    assert success is True
-
-
-@patch("smtplib.SMTP")
 def test_email_headers_correct(mock_smtp, email_service):
     """Test that email headers are set correctly"""
     mock_server = MagicMock()
@@ -340,3 +289,187 @@ def test_email_template_responsive_styles(email_service):
     # Check for responsive meta tag
     assert 'name="viewport"' in html
     assert "width=device-width" in html
+
+
+async def save(test_db: AsyncSession, config: dict[str, str]) -> None:
+    test_db.add_all([Config(key=key, value=value) for key, value in config.items()])
+    await test_db.commit()
+
+
+@pytest.fixture
+async def smtp(test_db):
+    """The connection to the mail server saved in Settings"""
+    config = {
+        "email_notifications_enabled": "true",
+        "smtp_host": "smtp.example.com",
+        "smtp_port": "587",
+        "smtp_user": "user@example.com",
+        "smtp_password": encrypt_test_password("app-pass"),
+        "enable_scheduled_deletion": "true",
+    }
+    await save(test_db, config)
+    with patch("smtplib.SMTP") as smtp:
+        yield smtp
+
+
+def mail_sent(smtp) -> tuple[str, str, str]:
+    """The one mail that was sent: its subject, its plain text and its HTML"""
+    send = smtp.return_value.__enter__.return_value.send_message
+    send.assert_called_once()
+    mail = send.call_args.args[0]
+    texts = [part.get_payload(decode=True).decode() for part in mail.get_payload()]
+    return mail["Subject"], *(" ".join(text.split()) for text in texts)
+
+
+PLEX = {
+    "plex_auth_token": "token",
+    "plex_server_name": "Server",
+    "plex_libraries": "Movies <4K>",
+}
+JELLYFIN = {
+    "jellyfin_url": "http://jellyfin",
+    "jellyfin_api_key": "key",
+    "jellyfin_libraries": "Shows",
+}
+
+
+async def scheduled_scan(test_db: AsyncSession) -> bool:
+    """Run one that can read Plex but not Jellyfin, and say if a deletion follows"""
+    scheduler = ScanScheduler()
+    with (
+        patch(
+            "app.services.scheduler.AsyncSessionLocal",
+            async_sessionmaker(test_db.bind, expire_on_commit=False),
+        ),
+        patch("app.services.media_server.plex_service.MyPlexAccount") as plex,
+        patch("app.services.media_server.jellyfin_adapter.JellyfinClient") as client,
+    ):
+        library = plex().resource().connect().library
+        library.sections.return_value = [MagicMock(title="Movies <4K>", type="movie")]
+        library.section().all.return_value = library.section().search.return_value = []
+        client().authenticate.return_value = {"State": CONNECTION_STATE.Unavailable}
+        client().get_credentials.return_value = {}
+        await scheduler._run_scheduled_scan()
+    return scheduler.scheduler.get_job("scheduled_deletion") is not None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "config, state, text",
+    [
+        (PLEX, "Complete", 'has completed successfully. Libraries Scanned: "Movies'),
+        (PLEX | JELLYFIN, "Incomplete", f'{SKIPPED} Libraries Scanned: "Movies <4K>"'),
+    ],
+    ids=["all read", "partly read"],
+)
+async def test_a_scheduled_scan_is_mailed_as_it_went(
+    config, state, text, smtp, test_db
+):
+    """One that missed a server is no success, and no deletion follows it"""
+    await save(test_db, config)
+
+    deletion_follows = await scheduled_scan(test_db)
+
+    subject, plain, html = mail_sent(smtp)
+    assert subject == f"Deduparr - Scan {state}"
+    assert text in plain
+    assert "href" not in html
+    assert deletion_follows == (state == "Complete")
+
+
+@pytest.mark.asyncio
+async def test_a_scheduled_scan_that_read_nothing_is_mailed_if_it_had_to(smtp, test_db):
+    """Not when no library is selected, but when the server of one is not there"""
+    await save(test_db, JELLYFIN | {"jellyfin_libraries": ""})
+    assert not await scheduled_scan(test_db)
+    smtp.assert_not_called()
+
+    await save_selected_libraries(test_db, {MediaServerType.JELLYFIN: ["Shows"]})
+    await test_db.commit()
+    assert not await scheduled_scan(test_db)
+    subject, plain, _ = mail_sent(smtp)
+    assert subject == "Deduparr - Scan Incomplete"
+    assert f"{SKIPPED} Libraries Scanned: None" in plain
+
+
+@pytest.mark.asyncio
+async def test_scan_mail_counts_what_the_scan_did(smtp, test_db):
+    await send_scan_complete_email(
+        test_db,
+        ScanTotals(duplicates_found=9, sets_created=2, sets_updated=1, sets_removed=3),
+    )
+
+    assert (
+        "Duplicate Files Found: 9 New Duplicate Sets: 2 Updated Sets: 1 Removed Sets: 3"
+        in mail_sent(smtp)[1]
+    )
+
+
+@pytest.mark.asyncio
+async def test_deletion_mail_shows_errors_and_notes_as_they_are(smtp, test_db):
+    """They hold file paths and the texts of exceptions, with any character in them"""
+    error, note = "Movie <4K> & more.mkv: refused", "Radarr <v6>: not told"
+
+    await ScheduledDeletionService(test_db)._send_deletion_email(
+        {"sets_processed": 1, "files_deleted": 2, "errors": [error], "warnings": [note]}
+    )
+
+    _, plain, html = mail_sent(smtp)
+    assert f"• {error}" in plain and f"• {note}" in plain
+    assert escape(error) in html and escape(note) in html
+    assert "href" not in html
+
+
+@pytest.mark.asyncio
+async def test_the_test_mail_shows_the_settings_as_they_are(smtp):
+    EmailService("mail&copy", 587, "ops&copy", "app-pass").send_test_email("to")
+
+    _, plain, html = mail_sent(smtp)
+    assert "Server: mail&copy:587 Username: ops&copy" in plain
+    assert escape("mail&copy") in html and escape("ops&copy") in html
+
+
+@pytest.mark.asyncio
+async def test_no_mail_once_switched_off(smtp, test_db):
+    """Settings keeps the mail server when mails are switched off"""
+    await test_db.execute(
+        update(Config)
+        .where(Config.key == "email_notifications_enabled")
+        .values(value="false")
+    )
+
+    await send_scan_complete_email(test_db, ScanTotals())
+
+    smtp.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sender", ["test mail", "scan mail"])
+async def test_a_silent_mail_server_holds_up_nothing_else(
+    sender, smtp, client, test_db
+):
+    """Everything else is answered while the mail server is waited for"""
+    loop = asyncio.get_running_loop()
+    answered = threading.Event()
+
+    def connect(*args, **kwargs):
+        loop.call_soon_threadsafe(answered.set)
+        assert answered.wait(5)
+        return DEFAULT
+
+    smtp.side_effect = connect
+    if sender == "scan mail":
+        await send_scan_complete_email(test_db, ScanTotals())
+    else:
+        await client.post(
+            "/api/setup/test/email",
+            json={
+                "smtp_host": "smtp.example.com",
+                "smtp_port": 587,
+                "smtp_user": "user@example.com",
+                "smtp_password": "app-pass",
+                "notification_email": "user@example.com",
+            },
+        )
+
+    mail_sent(smtp)

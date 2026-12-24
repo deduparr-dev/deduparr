@@ -8,7 +8,7 @@ https://www.trendmicro.com/en_us/research/25/i/npm-supply-chain-attack.html
 ### Security Measures
 
 1. **Package Lock Enforcement**: `package-lock.json` is required and enforced
-2. **Registry Pinning**: `.npmrc` pins the official npm registry (the development image, `frontend/Dockerfile.dev`, tries the registry.npmmirror.com mirror first)
+2. **Registry Pinning**: `.npmrc` pins the official npm registry
 3. **Integrity Checking**: Package integrity verified via checksums
 4. **Version Pinning**: New dependencies are saved with exact versions (`save-exact=true`), and `package-lock.json` pins every installed version
 5. **Regular Audits**: `npm audit` is recommended before releases.

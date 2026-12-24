@@ -1,5 +1,5 @@
 import { test, expect } from "@playwright/test";
-import { gotoApp, markConfigured } from "./helpers";
+import { getPendingSets, gotoApp, markConfigured, seedDuplicateSets, uniqueTitle } from "./helpers";
 
 test.describe("pages", () => {
   test.beforeEach(async ({ request }) => {
@@ -25,6 +25,23 @@ test.describe("pages", () => {
     await gotoApp(page, "/scan");
 
     await expect(page.getByText("Scan for Duplicates").first()).toBeVisible();
+  });
+
+  // A class whose colour the theme does not define has no CSS, and nothing reports it
+  test("Dry Run looks different once it is unticked", async ({ page, request }) => {
+    const [{ keep }] = await seedDuplicateSets(request, [uniqueTitle("Ticked")]);
+    const pending = await getPendingSets(request);
+    const set = pending.find((s) => s.files.some((file) => file.file_path === keep));
+    await gotoApp(page, "/scan");
+    const card = page.getByTestId(`duplicate-set-${set!.id}`);
+    await expect(card).toHaveCount(1);
+    await card.getByRole("button", { name: "Delete Duplicates" }).click();
+
+    const dryRun = card.getByRole("checkbox", { name: /dry run/i });
+    const fill = () => dryRun.evaluate((box) => getComputedStyle(box).backgroundColor);
+    const ticked = await fill();
+    await dryRun.uncheck();
+    expect(await fill()).not.toBe(ticked);
   });
 
   test("no page logs an uncaught application error", async ({ page }) => {

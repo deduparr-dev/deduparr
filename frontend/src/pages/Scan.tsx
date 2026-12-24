@@ -611,7 +611,7 @@ export default function Scan() {
   const isDev = import.meta.env.DEV;
 
   return (
-    <div className="space-y-6 md:space-y-8 animate-fade-in">
+    <div className="space-y-6 md:space-y-8">
       {/* Header */}
       <div>
         <h1 className="text-2xl md:text-3xl font-bold text-foreground">Scan for Duplicates</h1>
@@ -621,7 +621,7 @@ export default function Scan() {
       </div>
 
       {/* Status Summary */}
-      <Card className="p-4 md:p-6 bg-gradient-to-br from-primary/5 to-secondary/5 border-primary/20">
+      <Card className="p-4 md:p-6 bg-gradient-to-br from-primary/5 to-secondary/5">
         <h3 className="font-semibold text-base md:text-lg mb-4">Current Status</h3>
         <div className="grid gap-4 md:gap-6 grid-cols-1 sm:grid-cols-3">
           <div>

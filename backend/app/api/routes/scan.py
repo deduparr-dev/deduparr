@@ -335,6 +335,21 @@ async def delete_all_duplicate_sets(
     )
 
 
+async def _get_set(set_id: int, db: AsyncSession) -> DuplicateSet:
+    """A duplicate set with its files"""
+    result = await db.execute(
+        select(DuplicateSet)
+        .options(selectinload(DuplicateSet.files))
+        .where(DuplicateSet.id == set_id)
+    )
+    duplicate_set = result.scalar_one_or_none()
+
+    if not duplicate_set:
+        raise HTTPException(status_code=404, detail=f"Duplicate set {set_id} not found")
+
+    return duplicate_set
+
+
 @router.post("/duplicates/{set_id}/delete", response_model=DeleteResponse)
 async def delete_duplicate_set(
     set_id: int,
@@ -355,17 +370,7 @@ async def delete_duplicate_set(
     """
     async with _one_deletion_at_a_time():
         async with keep_lock:
-            result = await db.execute(
-                select(DuplicateSet)
-                .options(selectinload(DuplicateSet.files))
-                .where(DuplicateSet.id == set_id)
-            )
-        duplicate_set = result.scalar_one_or_none()
-
-        if not duplicate_set:
-            raise HTTPException(
-                status_code=404, detail=f"Duplicate set {set_id} not found"
-            )
+            duplicate_set = await _get_set(set_id, db)
 
         if duplicate_set.status == DuplicateStatus.PROCESSED:
             raise HTTPException(
@@ -406,15 +411,7 @@ async def preview_deletion(
 
     Returns detailed information about which files would be kept vs deleted
     """
-    result = await db.execute(
-        select(DuplicateSet)
-        .options(selectinload(DuplicateSet.files))
-        .where(DuplicateSet.id == set_id)
-    )
-    duplicate_set = result.scalar_one_or_none()
-
-    if not duplicate_set:
-        raise HTTPException(status_code=404, detail=f"Duplicate set {set_id} not found")
+    duplicate_set = await _get_set(set_id, db)
 
     files_to_keep = []
     files_to_delete = []
@@ -487,16 +484,7 @@ async def update_file_keep_flag(
     - Cannot modify files in PROCESSED sets
     - Refused with a 409 while a deletion runs
     """
-    # Fetch the duplicate set with files
-    result = await db.execute(
-        select(DuplicateSet)
-        .options(selectinload(DuplicateSet.files))
-        .where(DuplicateSet.id == set_id)
-    )
-    duplicate_set = result.scalar_one_or_none()
-
-    if not duplicate_set:
-        raise HTTPException(status_code=404, detail=f"Duplicate set {set_id} not found")
+    duplicate_set = await _get_set(set_id, db)
 
     if duplicate_set.status == DuplicateStatus.PROCESSED:
         raise HTTPException(

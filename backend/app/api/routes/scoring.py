@@ -48,6 +48,16 @@ class ScoringRuleResponse(BaseModel):
     description: Optional[str] = None
 
 
+async def _get_rule(rule_id: int, db: AsyncSession) -> ScoringRule:
+    result = await db.execute(select(ScoringRule).where(ScoringRule.id == rule_id))
+    rule = result.scalar_one_or_none()
+
+    if not rule:
+        raise HTTPException(status_code=404, detail=f"Scoring rule {rule_id} not found")
+
+    return rule
+
+
 @router.get("/", response_model=List[ScoringRuleResponse])
 async def get_all_scoring_rules(
     enabled_only: bool = False, db: AsyncSession = Depends(get_db)
@@ -83,13 +93,7 @@ async def get_scoring_rule(rule_id: int, db: AsyncSession = Depends(get_db)):
     Returns:
         Scoring rule details
     """
-    result = await db.execute(select(ScoringRule).where(ScoringRule.id == rule_id))
-    rule = result.scalar_one_or_none()
-
-    if not rule:
-        raise HTTPException(status_code=404, detail=f"Scoring rule {rule_id} not found")
-
-    return rule
+    return await _get_rule(rule_id, db)
 
 
 @router.post("/", response_model=ScoringRuleResponse, status_code=201)
@@ -105,13 +109,7 @@ async def create_scoring_rule(
     Returns:
         Created scoring rule
     """
-    rule = ScoringRule(
-        rule_type=rule_data.rule_type,
-        pattern=rule_data.pattern,
-        score_modifier=rule_data.score_modifier,
-        enabled=rule_data.enabled,
-        description=rule_data.description,
-    )
+    rule = ScoringRule(**rule_data.model_dump())
 
     db.add(rule)
     await db.commit()
@@ -134,22 +132,10 @@ async def update_scoring_rule(
     Returns:
         Updated scoring rule
     """
-    result = await db.execute(select(ScoringRule).where(ScoringRule.id == rule_id))
-    rule = result.scalar_one_or_none()
+    rule = await _get_rule(rule_id, db)
 
-    if not rule:
-        raise HTTPException(status_code=404, detail=f"Scoring rule {rule_id} not found")
-
-    if rule_data.rule_type is not None:
-        rule.rule_type = rule_data.rule_type
-    if rule_data.pattern is not None:
-        rule.pattern = rule_data.pattern
-    if rule_data.score_modifier is not None:
-        rule.score_modifier = rule_data.score_modifier
-    if rule_data.enabled is not None:
-        rule.enabled = rule_data.enabled
-    if rule_data.description is not None:
-        rule.description = rule_data.description
+    for field, value in rule_data.model_dump(exclude_none=True).items():
+        setattr(rule, field, value)
 
     await db.commit()
     await db.refresh(rule)
@@ -168,11 +154,7 @@ async def delete_scoring_rule(rule_id: int, db: AsyncSession = Depends(get_db)):
     Returns:
         Success message
     """
-    result = await db.execute(select(ScoringRule).where(ScoringRule.id == rule_id))
-    rule = result.scalar_one_or_none()
-
-    if not rule:
-        raise HTTPException(status_code=404, detail=f"Scoring rule {rule_id} not found")
+    rule = await _get_rule(rule_id, db)
 
     await db.delete(rule)
     await db.commit()
@@ -224,13 +206,7 @@ async def create_batch_scoring_rules(
     created_rules = []
 
     for rule_data in rules_data:
-        rule = ScoringRule(
-            rule_type=rule_data.rule_type,
-            pattern=rule_data.pattern,
-            score_modifier=rule_data.score_modifier,
-            enabled=rule_data.enabled,
-            description=rule_data.description,
-        )
+        rule = ScoringRule(**rule_data.model_dump())
         db.add(rule)
         created_rules.append(rule)
 

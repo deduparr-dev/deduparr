@@ -31,16 +31,6 @@ class Settings(BaseSettings):
     plex_auth_token: Optional[str] = None  # OAuth token from plex.tv
     plex_server_name: Optional[str] = None  # Name of Plex server to use
 
-    radarr_url: Optional[str] = None
-    radarr_api_key: Optional[str] = None
-
-    sonarr_url: Optional[str] = None
-    sonarr_api_key: Optional[str] = None
-
-    qbittorrent_url: Optional[str] = None
-    qbittorrent_username: Optional[str] = None
-    qbittorrent_password: Optional[str] = None
-
     # Paths
     config_dir: str = "/config"
 

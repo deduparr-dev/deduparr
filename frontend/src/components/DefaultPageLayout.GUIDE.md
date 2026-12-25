@@ -40,7 +40,7 @@ export default function Dashboard() {
 ```tsx
 export default function Dashboard() {
   return (
-    <div className="space-y-6 md:space-y-8 animate-fade-in">
+    <div className="space-y-6 md:space-y-8">
       <div>
         <h1 className="text-2xl md:text-3xl font-bold">Dashboard</h1>
         <p className="text-sm md:text-base text-muted-foreground mt-1">
@@ -85,6 +85,7 @@ export default function Dashboard() {
 ## Component Checklist
 
 When creating a new page:
+- [ ] Return `PagePlaceholder` until its data is there
 - [ ] Wrap in `PageContainer`
 - [ ] Add `PageHeader` with title
 - [ ] Use `StatsGrid` for metrics

@@ -28,6 +28,7 @@ QueryParams = Mapping[str, Union[str, int, bool]]
 class QualityRef(TypedDict, total=False):
     id: int
     name: str
+    resolution: int
 
 
 class Revision(TypedDict, total=False):

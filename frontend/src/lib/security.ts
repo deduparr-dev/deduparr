@@ -85,6 +85,10 @@ function sanitizeConsoleArg(arg: unknown): unknown {
     // Sanitize URLs with tokens
     return sanitizeUrl(arg);
   }
+  // What an Error says is not enumerable: as an object it would show as {}
+  if (arg instanceof Error) {
+    return sanitizeUrl(String(arg));
+  }
   if (arg && typeof arg === "object") {
     // Sanitize objects (shallow clone to avoid mutations)
     return sanitizeObject(arg);

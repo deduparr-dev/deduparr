@@ -23,6 +23,7 @@ from app.services.download.qbittorrent_service import QBittorrentService
 from app.services.arr.radarr_service import RadarrService
 from app.services.arr.sonarr_service import SonarrService
 from app.services.shared.security import (
+    SENSITIVE_CONFIG_KEYS,
     decrypt_if_encrypted,
     encrypt_if_sensitive,
     is_masked,
@@ -43,6 +44,15 @@ class SetupService:
     ARR_SERVICE_KEYS = {
         "radarr": ["radarr_url", "radarr_api_key"],
         "sonarr": ["sonarr_url", "sonarr_api_key"],
+    }
+
+    # What goes with a service's address when it is emptied
+    SERVICE_CREDENTIALS = {
+        "jellyfin_url": ["jellyfin_api_key"],
+        "radarr_url": ["radarr_api_key"],
+        "sonarr_url": ["sonarr_api_key"],
+        "qbittorrent_url": ["qbittorrent_username", "qbittorrent_password"],
+        "smtp_host": ["smtp_user", "smtp_password"],
     }
 
     SETUP_COMPLETE_KEY = "setup_completed"
@@ -173,9 +183,7 @@ class SetupService:
             plex_service = PlexService(
                 encrypted_token=auth_token, server_name=server_name
             )
-            result = plex_service.test_connection()
-
-            return result
+            return await asyncio.to_thread(plex_service.test_connection)
         except Exception as e:
             logger.error(f"Plex connection test failed: {str(e)}")
             return {"success": False, "error": str(e)}
@@ -310,10 +318,12 @@ class SetupService:
             plex_service = PlexService(
                 encrypted_token=auth_token, server_name=server_name
             )
-            server = plex_service._get_server()
+            sections = await asyncio.to_thread(
+                lambda: plex_service._get_server().library.sections()
+            )
             libraries = []
 
-            for library in server.library.sections():
+            for library in sections:
                 libraries.append(
                     {
                         "key": str(library.key),
@@ -333,15 +343,23 @@ class SetupService:
         Save configuration settings
 
         Args:
-            config_data: Dictionary of config key-value pairs
+            config_data: Dictionary of config key-value pairs. An empty value
+                removes the stored one, a service's address its login as well
         """
-        for key, value in config_data.items():
-            # Skip empty values - don't save them
-            if not value:
-                logger.warning(f"Skipping empty value for key: {key}")
+        # Empty values last, so that a login typed along with an emptied address
+        # goes too
+        for key, value in sorted(config_data.items(), key=lambda item: not item[1]):
+            # A stored secret is only shown as a mask: that or a blank keeps it
+            if is_masked(key, value) or (not value and key in SENSITIVE_CONFIG_KEYS):
                 continue
-            # The mask a secret was shown as keeps the stored one
-            if is_masked(key, value):
+            if not value:
+                await self.db.execute(
+                    delete(Config).where(
+                        Config.key.in_([key, *self.SERVICE_CREDENTIALS.get(key, [])])
+                    )
+                )
+                if key == "jellyfin_url":
+                    await drop_pending_sets(self.db, MediaServerType.JELLYFIN)
                 continue
 
             # Secrets are encrypted by the one helper every write path uses

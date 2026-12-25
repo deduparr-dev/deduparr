@@ -129,8 +129,10 @@ export default function SetupWizard() {
   const [plexServerName, setPlexServerName] = useState<string>("");
   const [libraries, setLibraries] = useState<MediaLibrary[]>([]);
   const [selectedLibraries, setSelectedLibraries] = useState<SelectedLibrary[]>([]);
-  const [pinCode, setPinCode] = useState<string>("");
+  const [plexAuthUrl, setPlexAuthUrl] = useState<string>("");
   const plexAuthWindowRef = useRef<Window | null>(null);
+  // The sign-in being waited for, if any
+  const plexPinRef = useRef("");
 
   // Services state
   const [radarrUrl, setRadarrUrl] = useState("");
@@ -163,8 +165,8 @@ export default function SetupWizard() {
   }
 
   function handleCancelAuth() {
+    plexPinRef.current = "";
     setIsPolling(false);
-    setPinCode("");
     setError("");
     closeAuthWindow();
     setCurrentStep("welcome");
@@ -192,7 +194,7 @@ export default function SetupWizard() {
       try {
         // Initiate Plex OAuth
         const authResponse = await setupAPI.initiatePlexAuth();
-        setPinCode(authResponse.pin_id);
+        setPlexAuthUrl(authResponse.auth_url);
         setCurrentStep("plex-auth");
 
         // Open Plex auth popup
@@ -216,10 +218,13 @@ export default function SetupWizard() {
   }
 
   async function pollForAuth(pinId: string) {
+    plexPinRef.current = pinId;
+    const cancelled = () => plexPinRef.current !== pinId;
     const maxAttempts = 60; // Poll for up to 5 minutes
     let attempts = 0;
 
     const poll = async () => {
+      if (cancelled()) return;
       if (attempts >= maxAttempts) {
         setError("Authentication timed out. Please try again.");
         setIsPolling(false);
@@ -229,16 +234,18 @@ export default function SetupWizard() {
 
       try {
         const result = await setupAPI.checkPlexAuth(pinId);
+        if (cancelled()) return;
         if (result.success && result.encrypted_token) {
           setPlexAuthToken(result.encrypted_token);
-          setIsPolling(false);
 
           // Close the Plex auth popup window on success
           closeAuthWindow();
+          setPlexAuthUrl("");
 
           // Fetch available servers
           try {
             const { servers } = await setupAPI.getPlexServers(result.encrypted_token);
+            if (cancelled()) return;
 
             setPlexServers(servers);
             if (servers.length === 1) {
@@ -254,9 +261,11 @@ export default function SetupWizard() {
               setError("No Plex servers found for your account");
             }
           } catch (err) {
+            if (cancelled()) return;
             console.error("Failed to fetch servers:", err);
             setError("Failed to fetch Plex servers");
           }
+          setIsPolling(false);
         } else {
           attempts++;
           setTimeout(poll, 5000); // Poll every 5 seconds
@@ -372,6 +381,8 @@ export default function SetupWizard() {
         if (choice.plex && plexAuthToken) {
           config.plex_auth_token = plexAuthToken;
           config.plex_server_name = plexServerName;
+          // A URL saved in Settings can be another server's
+          config.plex_server_url = "";
         }
         if (choice.jellyfin && jellyfinUrl && jellyfinApiKey) {
           config.jellyfin_url = jellyfinUrl;
@@ -411,7 +422,7 @@ export default function SetupWizard() {
   }
 
   return (
-    <div className="min-h-screen bg-gradient-to-br from-muted/30 to-muted/50 py-6 md:py-12 px-4">
+    <div className="min-h-screen py-6 md:py-12 px-4">
       <div className="max-w-4xl mx-auto">
         <ProgressIndicator currentStep={currentStep} choice={choice} />
 
@@ -424,7 +435,7 @@ export default function SetupWizard() {
           </Card>
         )}
 
-        <Card className="p-4 md:p-8 animate-fade-in">
+        <Card className="p-4 md:p-8">
           {/* Welcome Step */}
           {currentStep === "welcome" && (
             <div className="text-center max-w-2xl mx-auto space-y-4 md:space-y-6">
@@ -485,22 +496,34 @@ export default function SetupWizard() {
               </div>
               <h2 className="text-xl md:text-2xl font-bold">Authenticate with Plex</h2>
 
-              {isPolling && (
+              {isPolling ? (
                 <Card className="p-4 md:p-6 bg-card border-border">
                   <div className="flex flex-col items-center gap-4">
                     <Loader2 className="w-10 h-10 md:w-12 md:h-12 text-primary animate-spin" />
-                    <div>
-                      <p className="font-medium mb-1 text-sm md:text-base">
-                        Waiting for authorization...
+                    {plexAuthUrl ? (
+                      <>
+                        <div>
+                          <p className="font-medium mb-1 text-sm md:text-base">
+                            Waiting for authorization...
+                          </p>
+                          <p className="text-xs md:text-sm text-muted-foreground">
+                            Please complete the authentication in the popup window
+                          </p>
+                        </div>
+                        <a
+                          href={plexAuthUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="text-xs md:text-sm underline"
+                        >
+                          No popup window? Open the Plex sign-in here
+                        </a>
+                      </>
+                    ) : (
+                      <p className="font-medium text-sm md:text-base">
+                        Loading your Plex servers...
                       </p>
-                      <p className="text-xs md:text-sm text-muted-foreground">
-                        Please complete the authentication in the popup window
-                      </p>
-                    </div>
-                    <div className="p-3 md:p-4 bg-background rounded-lg border">
-                      <p className="text-xs text-muted-foreground mb-1">PIN Code:</p>
-                      <p className="text-xl md:text-2xl font-mono font-bold">{pinCode}</p>
-                    </div>
+                    )}
                     <Button
                       variant="outline"
                       onClick={handleCancelAuth}
@@ -510,6 +533,20 @@ export default function SetupWizard() {
                     </Button>
                   </div>
                 </Card>
+              ) : (
+                <div className="flex flex-col sm:flex-row gap-3">
+                  <Button
+                    variant="outline"
+                    onClick={handleCancelAuth}
+                    disabled={isPending}
+                    className="flex-1"
+                  >
+                    Back
+                  </Button>
+                  <Button onClick={startPlexAuth} disabled={isPending} className="flex-1">
+                    Try Again
+                  </Button>
+                </div>
               )}
             </div>
           )}
@@ -527,75 +564,53 @@ export default function SetupWizard() {
                 </p>
               </div>
 
-              {!plexAuthToken || plexAuthToken === "" ? (
-                <div className="flex flex-col items-center gap-4">
-                  <Button
-                    size="lg"
-                    onClick={startPlexAuth}
-                    disabled={isPending}
-                    className="w-full sm:w-auto"
-                  >
-                    {isPending ? (
-                      <>
-                        <Loader2 className="w-4 h-4 mr-2 animate-spin" />
-                        Starting...
-                      </>
-                    ) : (
-                      "Authenticate with Plex"
-                    )}
-                  </Button>
-                </div>
-              ) : (
-                <>
-                  {plexServers.length > 1 && (
-                    <PlexServerSelect
-                      servers={plexServers}
-                      value={plexServerName}
-                      onChange={(name) => {
-                        setPlexServerName(name);
-                        forgetTest("plex");
-                      }}
-                    />
-                  )}
-
-                  <TestResultDisplay result={testResults.plex} />
-
-                  <div className="flex flex-col sm:flex-row gap-3">
-                    <Button
-                      variant="outline"
-                      onClick={() => setCurrentStep("welcome")}
-                      className="flex-1"
-                    >
-                      Back
-                    </Button>
-                    <Button
-                      onClick={testPlexConnection}
-                      disabled={isPending || !plexServerName}
-                      className="flex-1"
-                    >
-                      {isPending ? (
-                        <>
-                          <Loader2 className="w-4 h-4 mr-2 animate-spin" />
-                          Testing...
-                        </>
-                      ) : (
-                        "Test Connection"
-                      )}
-                    </Button>
-                    {testResults.plex?.success && (
-                      <Button
-                        onClick={() => {
-                          loadPlexLibraries(plexAuthToken, plexServerName);
-                          setCurrentStep(choice.jellyfin ? "jellyfin" : "libraries");
-                        }}
-                        className="flex-1"
-                      >
-                        Next: Libraries
-                      </Button>
-                    )}
-                  </div>
-                </>
+              {plexServers.length > 1 && (
+                <PlexServerSelect
+                  servers={plexServers}
+                  value={plexServerName}
+                  onChange={(name) => {
+                    setPlexServerName(name);
+                    forgetTest("plex");
+                  }}
+                />
               )}
+
+              <TestResultDisplay result={testResults.plex} />
+
+              <div className="flex flex-col sm:flex-row gap-3">
+                <Button
+                  variant="outline"
+                  onClick={() => setCurrentStep("welcome")}
+                  className="flex-1"
+                >
+                  Back
+                </Button>
+                <Button
+                  onClick={testPlexConnection}
+                  disabled={isPending || !plexServerName}
+                  className="flex-1"
+                >
+                  {isPending ? (
+                    <>
+                      <Loader2 className="w-4 h-4 mr-2 animate-spin" />
+                      Testing...
+                    </>
+                  ) : (
+                    "Test Connection"
+                  )}
+                </Button>
+                {testResults.plex?.success && (
+                  <Button
+                    onClick={() => {
+                      loadPlexLibraries(plexAuthToken, plexServerName);
+                      setCurrentStep(choice.jellyfin ? "jellyfin" : "libraries");
+                    }}
+                    className="flex-1"
+                  >
+                    Next: Libraries
+                  </Button>
+                )}
+              </div>
             </div>
           )}
 
@@ -621,6 +636,7 @@ export default function SetupWizard() {
                   <Checkbox
                     id="choose-plex"
                     checked={choice.plex}
+                    disabled={isPending}
                     onCheckedChange={(checked) =>
                       setChoice((prev) => ({ ...prev, plex: checked === true }))
                     }
@@ -641,6 +657,7 @@ export default function SetupWizard() {
                   <Checkbox
                     id="choose-jellyfin"
                     checked={choice.jellyfin}
+                    disabled={isPending}
                     onCheckedChange={(checked) =>
                       setChoice((prev) => ({ ...prev, jellyfin: checked === true }))
                     }
@@ -666,6 +683,7 @@ export default function SetupWizard() {
                 <Button
                   variant="outline"
                   onClick={() => setCurrentStep("welcome")}
+                  disabled={isPending}
                   className="flex-1"
                 >
                   Back
@@ -706,6 +724,7 @@ export default function SetupWizard() {
                   <Label htmlFor="jellyfin-url">Server URL</Label>
                   <Input
                     id="jellyfin-url"
+                    type="url"
                     value={jellyfinUrl}
                     onChange={(e) => {
                       setJellyfinUrl(e.target.value);

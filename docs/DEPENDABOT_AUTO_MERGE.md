@@ -27,10 +27,12 @@ was ever proposed.
 ## How a Pull Request Gets Merged
 
 [dependabot-auto-merge.yml](../.github/workflows/dependabot-auto-merge.yml)
-runs when the CI/CD workflow finishes on a Dependabot pull request. If CI
-passed, it waits for the other required checks and squash-merges the pull
-request, but only the commit CI passed on: if Dependabot pushed a newer one in
-the meantime, that one waits for its own run.
+runs when the CI/CD workflow finishes on a Dependabot pull request: one that
+Dependabot opened, with CI triggered by Dependabot. A CI run that somebody else
+triggered, by pushing to it for example, merges nothing. If CI passed, it waits
+for the other required checks and squash-merges the pull request, but only the
+commit CI passed on: if Dependabot pushed a newer one in the meantime, that one
+waits for its own run.
 
 Only a [code owner](../.github/CODEOWNERS) can approve a pull request into
 `develop`, so the merge goes through a GitHub App on `develop`'s bypass list,

@@ -8,12 +8,10 @@ import logging
 import os
 from typing import Dict, List, Literal, Optional, Tuple
 
-from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import selectinload
 
 from app.models import DuplicateFile, DuplicateSet
-from app.models.duplicate import DuplicateStatus, MediaType, decode_inode, encode_inode
+from app.models.duplicate import DuplicateStatus, MediaType, encode_inode
 from app.services.arr.quality import (
     ArrQuality,
     ArrQualityRanker,
@@ -72,6 +70,7 @@ async def rank_files(
         arr_qualities = await arr_ranker.evaluate(
             media_type, [m.file_path for m in files_metadata]
         )
+        ranked = rank_by_arr_quality(ranked, arr_qualities)
     except ArrQualityUnavailable as e:
         logger_inst.warning(
             f"'{title}': *arr quality profile unavailable ({e}), "
@@ -79,7 +78,6 @@ async def rank_files(
         )
         return ranked, {}
 
-    ranked = rank_by_arr_quality(ranked, arr_qualities)
     for metadata, score, keep in ranked:
         quality = arr_qualities[metadata.file_path]
         logger_inst.info(
@@ -89,6 +87,32 @@ async def rank_files(
             f"custom format score {quality.custom_format_score}, score {score})"
         )
     return ranked, arr_qualities
+
+
+def describe_file(
+    file: DuplicateFile,
+    metadata: MediaMetadata,
+    score: int,
+    keep: bool,
+    arr_qualities: Dict[str, ArrQuality],
+) -> DuplicateFile:
+    """Store what a scan found and decided about a file"""
+    file.file_size = metadata.file_size
+    file.score = score
+    file.keep = keep
+    file.file_metadata = build_file_metadata(
+        metadata, arr_qualities.get(metadata.file_path)
+    )
+    file.inode = encode_inode(metadata.inode)
+    file.is_hardlink = metadata.is_hardlink
+    return file
+
+
+def has_changed(existing_set: DuplicateSet, current_files: List[MediaMetadata]) -> bool:
+    """Whether a file of a set came, went or was replaced since the last scan"""
+    current = {file.file_path: file.file_size for file in current_files}
+    stored = {(file.file_path, file.file_size) for file in existing_set.files}
+    return stored != set(current.items())
 
 
 async def verify_and_update_existing_set(
@@ -108,6 +132,7 @@ async def verify_and_update_existing_set(
     - Files were deleted externally (outside Deduparr)
     - Files were deleted through Plex, Radarr/Sonarr, or manually
     - File paths changed due to library reorganization
+    - A file was replaced by another one under the same name
 
     Args:
         db: Database session
@@ -122,156 +147,56 @@ async def verify_and_update_existing_set(
         Tuple of (set_still_valid, files_removed_count)
         set_still_valid is False if the set should be deleted (< 2 files remaining)
     """
-    current_paths = {m.file_path for m in current_files_metadata}
+    current = {m.file_path: m for m in current_files_metadata}
+    current_paths = set(current)
     db_file_paths = {f.file_path for f in existing_set.files}
 
     # Find files in DB that are no longer in Plex
     removed_paths = db_file_paths - current_paths
     # Find new files in Plex that aren't in DB
-    new_paths = current_paths - db_file_paths
+    new_paths = [path for path in current if path not in db_file_paths]
 
-    files_removed = 0
-
-    if removed_paths:
-        logger_inst.info(
-            f"Detected {len(removed_paths)} externally removed file(s) for '{existing_set.title}'"
-        )
-        for file in list(existing_set.files):
-            if file.file_path in removed_paths:
-                logger_inst.info(f"  Removing stale file record: {file.file_path}")
-                await db.delete(file)
-                files_removed += 1
-
-        await db.flush()
-
-    # Add any new files that appeared in Plex
-    if new_paths:
-        logger_inst.info(
-            f"Detected {len(new_paths)} new file(s) for '{existing_set.title}'"
-        )
-        for metadata in current_files_metadata:
-            if metadata.file_path in new_paths:
-                # Score the new file
-                ranked = scoring_engine.rank_duplicates([metadata], custom_rules)
-                if ranked:
-                    _, score, keep = ranked[0]
-                    new_file = DuplicateFile(
-                        set_id=existing_set.id,
-                        file_path=metadata.file_path,
-                        file_size=metadata.file_size,
-                        score=score,
-                        keep=keep,
-                        file_metadata=build_file_metadata(metadata),
-                        inode=encode_inode(metadata.inode),
-                        is_hardlink=metadata.is_hardlink,
-                    )
-                    db.add(new_file)
-                    logger_inst.info(f"  Added new file: {metadata.file_path}")
-
-        await db.flush()
-
-    # Calculate expected file count after changes
-    expected_file_count = len(db_file_paths) - len(removed_paths) + len(new_paths)
-
-    if expected_file_count < 2:
+    if len(current_paths) < 2:
         # Not enough files remaining - delete the set
         logger_inst.info(
-            f"Removing duplicate set '{existing_set.title}' - only {expected_file_count} file(s) remaining"
+            f"Removing duplicate set '{existing_set.title}' - only {len(current_paths)} file(s) remaining"
         )
-        # Refresh the set from DB to sync cascade state after individual file deletions
-        await db.refresh(existing_set)
         await db.delete(existing_set)
-        await db.flush()
-        return False, files_removed
+        return False, len(removed_paths)
 
-    # Re-rank files if any changes were made
-    if removed_paths or new_paths:
-        # Re-query to get updated file list for re-ranking
-        result = await db.execute(
-            select(DuplicateSet)
-            .options(selectinload(DuplicateSet.files))
-            .where(DuplicateSet.id == existing_set.id)
-            .execution_options(populate_existing=True)
-        )
-        updated_set = result.scalar_one_or_none()
+    if not has_changed(existing_set, current_files_metadata):
+        return True, 0
 
-        if not updated_set:
-            return False, files_removed
+    logger_inst.info(
+        f"'{existing_set.title}': {len(removed_paths)} file(s) gone, "
+        f"{len(new_paths)} new"
+    )
+    for file in list(existing_set.files):
+        if file.file_path in removed_paths:
+            existing_set.files.remove(file)
 
-        # Recalculate keep flags and space to reclaim
-        all_metadata = []
-        for file in updated_set.files:
-            metadata = MediaMetadata(
-                file_path=file.file_path,
-                file_size=file.file_size,
-                resolution=(
-                    json.loads(file.file_metadata).get("resolution")
-                    if file.file_metadata
-                    else None
-                ),
-                video_codec=(
-                    json.loads(file.file_metadata).get("video_codec")
-                    if file.file_metadata
-                    else None
-                ),
-                audio_codec=(
-                    json.loads(file.file_metadata).get("audio_codec")
-                    if file.file_metadata
-                    else None
-                ),
-                bitrate=(
-                    json.loads(file.file_metadata).get("bitrate")
-                    if file.file_metadata
-                    else None
-                ),
-                width=(
-                    json.loads(file.file_metadata).get("width")
-                    if file.file_metadata
-                    else None
-                ),
-                height=(
-                    json.loads(file.file_metadata).get("height")
-                    if file.file_metadata
-                    else None
-                ),
-                inode=decode_inode(file.inode),
-                is_hardlink=file.is_hardlink,
-            )
-            all_metadata.append((file, metadata))
+    paths = [file.file_path for file in existing_set.files] + new_paths
+    ranked, arr_qualities = await rank_files(
+        [current[path] for path in paths],
+        existing_set.media_type,
+        existing_set.title,
+        scoring_engine,
+        custom_rules,
+        logger_inst,
+        arr_ranker,
+    )
+    ranking = {m.file_path: (m, score, keep) for m, score, keep in ranked}
+    existing_set.files.extend(DuplicateFile(file_path=path) for path in new_paths)
+    for file in existing_set.files:
+        describe_file(file, *ranking[file.file_path], arr_qualities)
+    space_to_reclaim = sum(f.file_size for f in existing_set.files if not f.keep)
+    existing_set.space_to_reclaim = space_to_reclaim
 
-        ranked, arr_qualities = await rank_files(
-            [m for _, m in all_metadata],
-            updated_set.media_type,
-            updated_set.title,
-            scoring_engine,
-            custom_rules,
-            logger_inst,
-            arr_ranker,
-        )
-
-        # Update files with new scores and keep flags
-        path_to_ranking = {m.file_path: (s, k) for m, s, k in ranked}
-        space_to_reclaim = 0
-        for file, metadata in all_metadata:
-            if file.file_path in path_to_ranking:
-                score, keep = path_to_ranking[file.file_path]
-                file.score = score
-                file.keep = keep
-                file.file_metadata = build_file_metadata(
-                    metadata, arr_qualities.get(file.file_path)
-                )
-                if not keep:
-                    space_to_reclaim += file.file_size
-
-        updated_set.space_to_reclaim = space_to_reclaim
-        await db.flush()
-
-        logger_inst.info(
-            f"Updated duplicate set '{existing_set.title}': "
-            f"{len(updated_set.files)} files, {space_to_reclaim:,} bytes to reclaim"
-        )
-
-    return True, files_removed
+    logger_inst.info(
+        f"Updated duplicate set '{existing_set.title}': "
+        f"{len(existing_set.files)} files, {space_to_reclaim:,} bytes to reclaim"
+    )
+    return True, len(removed_paths)
 
 
 def validate_duplicate_files(
@@ -386,31 +311,26 @@ async def create_duplicate_set(
         metadata.file_size for metadata, score, keep in ranked_files if not keep
     )
 
-    dup_set = DuplicateSet(
-        media_server=media_server,
-        item_id=item_id,
-        title=title,
-        media_type=media_type,
-        status=DuplicateStatus.PENDING,
-        space_to_reclaim=space_to_reclaim,
-    )
-    db.add(dup_set)
-    await db.flush()
-
-    for metadata, score, keep in ranked_files:
-        dup_file = DuplicateFile(
-            set_id=dup_set.id,
-            file_path=metadata.file_path,
-            file_size=metadata.file_size,
-            score=score,
-            keep=keep,
-            file_metadata=build_file_metadata(
-                metadata, arr_qualities.get(metadata.file_path)
-            ),
-            inode=encode_inode(metadata.inode),
-            is_hardlink=metadata.is_hardlink,
+    db.add(
+        DuplicateSet(
+            media_server=media_server,
+            item_id=item_id,
+            title=title,
+            media_type=media_type,
+            status=DuplicateStatus.PENDING,
+            space_to_reclaim=space_to_reclaim,
+            files=[
+                describe_file(
+                    DuplicateFile(file_path=metadata.file_path),
+                    metadata,
+                    score,
+                    keep,
+                    arr_qualities,
+                )
+                for metadata, score, keep in ranked_files
+            ],
         )
-        db.add(dup_file)
+    )
 
     logger_inst.info(f"Created duplicate set for {media_type.value}: {title}")
     return True
@@ -433,4 +353,3 @@ async def cleanup_stale_set(
             f"Cleaning up stale duplicate set for {existing_set.media_type.value}: {existing_set.title} ({reason})"
         )
         await db.delete(existing_set)
-        await db.flush()

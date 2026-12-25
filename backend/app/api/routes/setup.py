@@ -2,7 +2,9 @@
 Setup wizard API endpoints
 """
 
+import asyncio
 import logging
+from contextlib import asynccontextmanager, nullcontext
 from typing import Dict, List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -10,6 +12,8 @@ from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_db
+from app.api.routes.scan import before_any_deletion
+from app.services.media_server import MediaServerType, configured_types
 from app.services.setup_service import SetupService
 from app.services.media_server.plex_service import PlexAuthService
 
@@ -24,6 +28,7 @@ class PlexConnectionTest(BaseModel):
 
     auth_token: str
     server_name: str
+    server_url: str = ""
 
 
 class JellyfinConnectionTest(BaseModel):
@@ -194,10 +199,12 @@ async def get_plex_servers(
         raise HTTPException(status_code=500, detail=str(e))
 
 
-@router.post("/plex/logout")
+@router.post("/plex/logout", dependencies=[Depends(before_any_deletion)])
 async def logout_plex(db: AsyncSession = Depends(get_db)):
     """
     Log out of Plex, leaving every other setting as it is
+
+    Refused with a 409 while a deletion or a scan runs: it drops Plex's pending sets.
 
     Returns:
         Success message
@@ -224,7 +231,7 @@ async def test_plex_connection(
     """
     setup_service = SetupService(db)
     result = await setup_service.test_plex_connection(
-        request.auth_token, request.server_name
+        request.auth_token, request.server_name, request.server_url
     )
     return result
 
@@ -358,7 +365,9 @@ async def test_email_connection(
         )
 
         # Send test email
-        success, error_msg = email_service.send_test_email(request.notification_email)
+        success, error_msg = await asyncio.to_thread(
+            email_service.send_test_email, request.notification_email
+        )
 
         if success:
             return ConnectionTestResponse(
@@ -459,13 +468,20 @@ async def save_configuration(
     Returns:
         Success message
     """
-    try:
-        setup_service = SetupService(db)
-        await setup_service.save_configuration(request.config)
-        return {"status": "success", "message": "Configuration saved"}
-    except Exception as e:
-        logger.error(f"Failed to save configuration: {str(e)}", exc_info=True)
-        raise HTTPException(status_code=500, detail=str(e))
+    # Emptying Jellyfin's address drops its pending sets
+    disconnects = request.config.get("jellyfin_url") == "" and (
+        MediaServerType.JELLYFIN in await configured_types(db)
+    )
+    async with (
+        asynccontextmanager(before_any_deletion)() if disconnects else nullcontext()
+    ):
+        try:
+            setup_service = SetupService(db)
+            await setup_service.save_configuration(request.config)
+            return {"status": "success", "message": "Configuration saved"}
+        except Exception as e:
+            logger.error(f"Failed to save configuration: {str(e)}", exc_info=True)
+            raise HTTPException(status_code=500, detail=str(e))
 
 
 @router.post("/complete")

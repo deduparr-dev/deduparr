@@ -436,8 +436,12 @@ async def test_real_run_deletes_from_disk(
     drop.write_bytes(b"d" * 1024)
 
     dup_set = await create_duplicate_set(title="Bulk Movie")
-    await create_duplicate_file(dup_set.id, file_path=str(keep), keep=True, score=90)
-    await create_duplicate_file(dup_set.id, file_path=str(drop), keep=False, score=10)
+    await create_duplicate_file(
+        dup_set.id, file_path=str(keep), file_size=2048, keep=True, score=90
+    )
+    await create_duplicate_file(
+        dup_set.id, file_path=str(drop), file_size=1024, keep=False, score=10
+    )
 
     summary = await ScheduledDeletionService(test_db).run_scheduled_deletion(
         dry_run=False, send_email=False
@@ -465,9 +469,15 @@ async def test_dry_run_leaves_files_in_place(
 
     dup_set = await create_duplicate_set(title="Bulk Movie")
     await create_duplicate_file(
-        dup_set.id, file_path=str(tmp_path / "keep.mkv"), keep=True, score=90
+        dup_set.id,
+        file_path=str(tmp_path / "keep.mkv"),
+        file_size=1024,
+        keep=True,
+        score=90,
     )
-    await create_duplicate_file(dup_set.id, file_path=str(drop), keep=False, score=10)
+    await create_duplicate_file(
+        dup_set.id, file_path=str(drop), file_size=1024, keep=False, score=10
+    )
 
     summary = await ScheduledDeletionService(test_db).run_scheduled_deletion(
         dry_run=True, send_email=False

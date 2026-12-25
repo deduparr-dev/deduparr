@@ -64,6 +64,7 @@ class ScoringEngine:
         "flac": 2500,
         "pcm": 2500,
         "dts": 2000,
+        "dca": 2000,  # What Plex calls DTS
         "eac3": 1250,
         "e-ac-3": 1250,
         "ac3": 1000,
@@ -212,7 +213,6 @@ class ScoringEngine:
             Additional score from custom rules
         """
         score = 0
-        file_path_lower = metadata.file_path.lower()
 
         for rule in custom_rules:
             if not rule.get("enabled", True):
@@ -222,7 +222,7 @@ class ScoringEngine:
             modifier = rule.get("score_modifier", 0)
 
             try:
-                if re.search(pattern.lower(), file_path_lower):
+                if re.search(pattern, metadata.file_path, re.IGNORECASE):
                     score += modifier
                     logger.debug(f"Custom rule '{pattern}' matched, added {modifier}")
             except re.error as e:

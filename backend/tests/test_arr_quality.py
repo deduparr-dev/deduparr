@@ -20,6 +20,7 @@ from app.services.arr.client import (
     RadarrClient,
     SonarrClient,
 )
+from app.services.arr.radarr_service import RadarrService
 from app.services.arr.quality import (
     PREFER_ARR_QUALITY_PROFILE_KEY,
     ArrQuality,
@@ -31,6 +32,7 @@ from app.services.arr.quality import (
 )
 from app.services.scan.helpers import (
     create_duplicate_set,
+    rank_files,
     verify_and_update_existing_set,
 )
 from app.services.scan.scoring_engine import MediaMetadata, ScoringEngine
@@ -282,6 +284,15 @@ def radarr_client_mock() -> AsyncMock:
 @pytest.mark.asyncio
 async def test_evaluate_radarr_tracked_and_untracked_files(test_db):
     client = radarr_client_mock()
+    # The name matches no title Radarr tracks, so it gives no score for the format
+    parser = RadarrClient(base_url="http://radarr", api_key="key")
+    answer = {
+        "parsedMovieInfo": resource("", 30, "Remux-1080p"),
+        "customFormats": [{"id": 1, "name": "HDR"}],
+        "customFormatScore": 0,
+    }
+    parser._request = AsyncMock(return_value=answer)
+    client.parse_file.side_effect = parser.parse_file
     ranker = ArrQualityRanker(test_db)
     tracked = "/movies/Film (2020)/Film.WEBDL-1080p.mkv"
     untracked = "/downloads/Film.2020.Remux-1080p.mkv"
@@ -368,6 +379,118 @@ async def test_evaluate_unavailable_when_media_not_matched(test_db):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "media_type, client_class, items, parsed_info, key",
+    [
+        (
+            MediaType.MOVIE,
+            RadarrClient,
+            "movie",
+            "parsedMovieInfo",
+            "radarr_reference_quality_profile",
+        ),
+        (
+            MediaType.EPISODE,
+            SonarrClient,
+            "series",
+            "parsedEpisodeInfo",
+            "sonarr_reference_quality_profile",
+        ),
+    ],
+)
+async def test_the_chosen_profile_ranks_only_untracked_titles(
+    test_db, media_type, client_class, items, parsed_info, key
+):
+    """/parse gives a custom format score of 0 to a name that matches no item"""
+    tracked_profile = {
+        "name": "Any",
+        "items": PROFILE["items"][::-1],
+        "formatItems": [{"format": 1, "name": "HDR", "score": 300}],
+    }
+    answers = {
+        f"/api/v3/{items}": [
+            {"id": 42, "path": "/library/Tracked", "qualityProfileId": 4}
+        ],
+        "/api/v3/moviefile": [],
+        "/api/v3/episodefile": [],
+        "/api/v3/qualityprofile/4": tracked_profile,
+        "/api/v3/qualityprofile": [
+            tracked_profile,
+            {**PROFILE, "id": 5, "name": "Chosen"},
+        ],
+        "/api/v3/parse": {
+            parsed_info: {"quality": {"quality": {"id": 3, "name": "WEBDL-1080p"}}},
+            "customFormats": [{"id": 1, "name": "HDR"}],
+            "customFormatScore": 0,
+        },
+    }
+
+    asked = []
+
+    def answer(request):
+        asked.append(request.url.path)
+        return httpx.Response(200, json=answers[request.url.path])
+
+    async def get_client(_media_type):
+        client = client_class(base_url="http://arr", api_key="key")
+        client._client = httpx.AsyncClient(
+            base_url="http://arr/api/v3", transport=httpx.MockTransport(answer)
+        )
+        return client
+
+    async def evaluate(*folders):
+        """The rank and custom format score of a file in each folder, or why not"""
+        ranker = ArrQualityRanker(test_db)
+        asked.clear()
+        results = []
+        with patch.object(ranker, "_get_client", side_effect=get_client):
+            for folder in folders:
+                path = f"/library/{folder}/a.mkv"
+                try:
+                    quality = (await ranker.evaluate(media_type, [path]))[path]
+                    results.append((quality.quality_rank, quality.custom_format_score))
+                except ArrQualityUnavailable as e:
+                    results.append(str(e))
+        return results, asked.count("/api/v3/qualityprofile")
+
+    arr_name = client_class.__name__.removesuffix("Client")
+    assert await evaluate("Untracked") == ([f"no matching item in {arr_name}"], 0)
+
+    config = Config(key=key, value="Chosen")
+    test_db.add(config)
+    await test_db.commit()
+    ranks = await evaluate("Untracked", "Tracked", "Also Untracked")
+    assert ranks == ([(0, 500), (3, 300), (0, 500)], 1)
+
+    config.value = "Renamed"
+    await test_db.commit()
+    gone = f"no profile 'Renamed' in {arr_name}"
+    assert await evaluate("Untracked", "Also Untracked") == ([gone, gone], 1)
+
+
+@pytest.mark.asyncio
+async def test_the_profiles_of_an_arr_that_cannot_list_them(test_db):
+    def refuse(request):
+        raise httpx.ConnectError("refused")
+
+    radarr = RadarrClient(base_url="http://radarr", api_key="key")
+    radarr._client = httpx.AsyncClient(
+        base_url="http://radarr/api/v3", transport=httpx.MockTransport(refuse)
+    )
+    url = "/api/config/arr-quality-profile/radarr/profiles"
+    async with AsyncClient(
+        transport=ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        not_saved = await client.get(url)
+        with patch.object(RadarrService, "_get_client", return_value=radarr):
+            silent = await client.get(url)
+
+    assert (not_saved.status_code, silent.status_code) == (400, 400)
+    assert "Radarr configuration not found" in not_saved.json()["detail"]
+    assert "Failed to connect" in silent.json()["detail"]
+
+
+@pytest.mark.asyncio
 async def test_evaluate_unavailable_when_quality_unparsed(test_db):
     client = radarr_client_mock()
     client.parse_file.return_value = resource(
@@ -426,7 +549,70 @@ async def test_parse_file_reads_the_quality_from_the_file_name(
 
     assert requests[0].url.params["title"] == "Film.1080p.BluRay.mkv"
     assert parsed["quality"] == quality
-    assert parsed["customFormatScore"] == 500
+    assert "customFormatScore" not in parsed
+
+
+@pytest.mark.asyncio
+async def test_a_name_ranks_a_file_only_at_the_files_own_resolution(test_db):
+    """/parse guesses a resolution for a name without one; an import reads the file's"""
+    tracked = resource("/movies/Film (2020)/Film.WEBDL-1080p.mkv", 3, "WEBDL-1080p")
+    tracked["quality"]["quality"]["resolution"] = 1080
+    answers = {
+        "/api/v3/movie": [
+            {"id": 42, "path": "/movies/Film (2020)", "qualityProfileId": 4}
+        ],
+        "/api/v3/moviefile": [{"id": 5, **tracked}],
+        "/api/v3/qualityprofile/4": PROFILE,
+    }
+
+    for name, quality, resolution, width, height, by_profile in (
+        ("Film (2020).mkv", "WEBDL-720p", 720, 3840, 2160, False),
+        ("Film (2020).mkv", "WEBDL-720p", 720, 1920, None, False),
+        ("Film (2020).mkv", "WEBDL-720p", 720, None, 2160, False),
+        ("Film (2020).mkv", "WEBDL-720p", 720, 720, 480, False),
+        ("Film (2020) BluRay.mkv", "Bluray-720p", 720, 1920, 804, False),
+        ("Film (2020).mp4", "SDTV", 480, 1280, 536, False),
+        ("Film.2020.1080p.WEB-DL.mkv", "WEBDL-1080p", 1080, 3840, 2160, False),
+        ("Film.2020.1080p.BluRay.mkv", "Bluray-1080p", 1080, 1920, 804, True),
+        ("Film.2020.1080p.BluRay.mkv", "Bluray-1080p", 1080, 1440, 1080, True),
+        ("Film.2020.480p.WEB-DL.mkv", "WEBDL-480p", 480, 720, 576, True),
+        ("Film.2020.1080p.CAM.mkv", "CAM", 0, 1920, 1080, True),
+        ("Film.2020.1080p.BluRay.mkv", "Bluray-1080p", 1080, None, None, True),
+    ):
+        answers["/api/v3/parse"] = {
+            "parsedMovieInfo": {
+                "quality": {
+                    "quality": {"id": 7, "name": quality, "resolution": resolution}
+                }
+            }
+        }
+        client = RadarrClient(base_url="http://radarr", api_key="key")
+        client._client = httpx.AsyncClient(
+            base_url="http://radarr/api/v3",
+            transport=httpx.MockTransport(
+                lambda request: httpx.Response(200, json=answers[request.url.path])
+            ),
+        )
+        ranker = ArrQualityRanker(test_db)
+
+        with patch.object(ranker.radarr_service, "_get_client", return_value=client):
+            _, arr_qualities = await rank_files(
+                [
+                    # Radarr rated the tracked file itself, whatever its size
+                    MediaMetadata(tracked["path"], 1000, width=1280, height=720),
+                    MediaMetadata(
+                        f"/movies/Film (2020)/{name}", 1000, width=width, height=height
+                    ),
+                ],
+                MediaType.MOVIE,
+                "Film",
+                ScoringEngine(),
+                [],
+                logging.getLogger("test"),
+                ranker,
+            )
+
+        assert bool(arr_qualities) is by_profile, (name, width, height)
 
 
 @pytest.mark.asyncio

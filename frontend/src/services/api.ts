@@ -9,6 +9,8 @@ export interface DashboardStats {
   total_duplicates: number; // Number of unique items (movies/episodes) with duplicates
   total_duplicate_files: number; // Total number of duplicate files
   pending_duplicates: number;
+  pending_movies: number;
+  pending_episodes: number;
   approved_duplicates: number;
   processed_duplicates: number;
   space_to_reclaim: number;
@@ -209,6 +211,7 @@ export interface LogsResponse {
 export interface AppConfig {
   plex_auth_token?: string;
   plex_server_name?: string;
+  plex_server_url?: string; // reach the server here instead of through plex.tv
   plex_libraries?: string;
   jellyfin_libraries?: string;
   radarr_url?: string;
@@ -220,6 +223,8 @@ export interface AppConfig {
   qbittorrent_password?: string;
   enable_deep_scan?: string; // "true" or "false" string from backend
   prefer_arr_quality_profile?: string; // "true" or "false" string from backend
+  radarr_reference_quality_profile?: string; // the name of one of Radarr's quality profiles
+  sonarr_reference_quality_profile?: string; // the name of one of Sonarr's quality profiles
   arr_follow_kept_copy?: string; // on unless "false"
   jellyfin_url?: string;
   jellyfin_api_key?: string;
@@ -321,8 +326,8 @@ async function requestError(response: Response): Promise<Error> {
   return new Error(text || response.statusText || `Request failed (${response.status})`);
 }
 
-async function fetchResponse(endpoint: string): Promise<Response> {
-  const response = await fetch(endpoint);
+async function fetchResponse(endpoint: string, init?: RequestInit): Promise<Response> {
+  const response = await fetch(endpoint, init);
 
   if (!response.ok) {
     throw await requestError(response);
@@ -336,53 +341,20 @@ async function fetchAPI<T>(endpoint: string): Promise<T> {
   return response.json() as Promise<T>;
 }
 
-async function postAPI<T, U>(endpoint: string, data: U): Promise<T> {
-  const response = await fetch(endpoint, {
-    method: "POST",
+async function sendAPI<T, U>(method: string, endpoint: string, data: U): Promise<T> {
+  const response = await fetchResponse(endpoint, {
+    method,
     headers: {
       "Content-Type": "application/json",
     },
     body: JSON.stringify(data),
   });
-
-  if (!response.ok) {
-    throw await requestError(response);
-  }
-
   return response.json() as Promise<T>;
 }
 
-async function putAPI<T, U>(endpoint: string, data: U): Promise<T> {
-  const response = await fetch(endpoint, {
-    method: "PUT",
-    headers: {
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify(data),
-  });
-
-  if (!response.ok) {
-    throw await requestError(response);
-  }
-
-  return response.json() as Promise<T>;
-}
-
-async function patchAPI<T, U>(endpoint: string, data: U): Promise<T> {
-  const response = await fetch(endpoint, {
-    method: "PATCH",
-    headers: {
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify(data),
-  });
-
-  if (!response.ok) {
-    throw await requestError(response);
-  }
-
-  return response.json() as Promise<T>;
-}
+const postAPI = <T, U>(endpoint: string, data: U) => sendAPI<T, U>("POST", endpoint, data);
+const putAPI = <T, U>(endpoint: string, data: U) => sendAPI<T, U>("PUT", endpoint, data);
+const patchAPI = <T, U>(endpoint: string, data: U) => sendAPI<T, U>("PATCH", endpoint, data);
 
 export interface UpdateFileKeepResponse {
   success: boolean;
@@ -446,6 +418,8 @@ export interface ArrQualityProfileSetting {
   enabled: boolean;
 }
 
+export type ArrName = "radarr" | "sonarr";
+
 export interface SchedulerConfig {
   enable_scheduled_scans: boolean;
   scan_schedule_mode: "daily" | "interval";
@@ -469,6 +443,9 @@ export const configAPI = {
     putAPI<ArrQualityProfileSetting, { enabled: boolean }>("/api/config/arr-quality-profile", {
       enabled,
     }),
+
+  getArrQualityProfiles: (arr: ArrName) =>
+    fetchAPI<string[]>(`/api/config/arr-quality-profile/${arr}/profiles`),
 
   // Point the Radarr/Sonarr item at the kept copy's folder when deleting the file it tracks
   updateArrFollowKeptCopySetting: (enabled: boolean) =>
@@ -505,10 +482,10 @@ export const setupAPI = {
   logoutPlex: () => postAPI<SaveResponse, Record<string, never>>("/api/setup/plex/logout", {}),
 
   // Service testing; a blank token, key or password tests the saved one
-  testPlex: (authToken: string, serverName: string) =>
-    postAPI<ServiceTestResponse, { auth_token: string; server_name: string }>(
+  testPlex: (authToken: string, serverName: string, serverUrl?: string) =>
+    postAPI<ServiceTestResponse, { auth_token: string; server_name: string; server_url?: string }>(
       "/api/setup/test/plex",
-      { auth_token: authToken, server_name: serverName }
+      { auth_token: authToken, server_name: serverName, server_url: serverUrl }
     ),
   testJellyfin: (config: JellyfinConfig) =>
     postAPI<ServiceTestResponse, JellyfinConfig>("/api/setup/test/jellyfin", config),

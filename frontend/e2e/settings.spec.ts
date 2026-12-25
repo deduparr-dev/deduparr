@@ -1,4 +1,4 @@
-import { test, expect } from "@playwright/test";
+import { test, expect, type APIRequestContext } from "@playwright/test";
 import {
   deleteConfig,
   getConfig,
@@ -8,6 +8,7 @@ import {
   markJellyfinUnconfigured,
   markServicesConfigured,
   markServicesUnconfigured,
+  markUnconfigured,
   setConfig,
 } from "./helpers";
 
@@ -180,5 +181,152 @@ test.describe("settings connection tests", () => {
 
     await expect(page.getByText("Connection failed")).toBeVisible();
     await expect(page.getByText("API key invalid or unauthorized")).toBeVisible();
+  });
+});
+
+test.describe("the quality profile for titles an *arr does not track", () => {
+  test.beforeEach(async ({ request }) => {
+    await markConfigured(request);
+    await markServicesConfigured(request);
+    await setConfig(request, "prefer_arr_quality_profile", "true");
+  });
+
+  test.afterEach(async ({ request }) => {
+    await markServicesUnconfigured(request);
+    await setConfig(request, "prefer_arr_quality_profile", "false");
+    await deleteConfig(request, "radarr_reference_quality_profile");
+  });
+
+  test("is saved, and can be cleared", async ({ page, request }) => {
+    const savedProfile = async () => (await getConfig(request)).radarr_reference_quality_profile;
+    const save = page.getByRole("button", { name: "Save Configuration" });
+    const profile = page.getByLabel("Quality profile for movies Radarr does not track");
+    const choices = ["None, use Deduparr's score", "Any"];
+    await gotoApp(page, "/settings");
+
+    await expect(profile.getByRole("option")).toHaveText(choices);
+    await expect(profile).toHaveValue("");
+    await expect(page.getByText(/^There is no profile/)).toHaveCount(0);
+    await profile.selectOption("Any");
+    await save.click();
+    await expect.poll(savedProfile, { timeout: 10_000 }).toBe("Any");
+    await expect(profile.getByRole("option")).toHaveText(choices);
+
+    // Still there, and still to be cleared, while Radarr does not answer
+    await setConfig(request, "radarr_url", "http://127.0.0.1:9");
+    await gotoApp(page, "/settings");
+    await expect(page.getByText(/^Failed to connect to/)).toBeVisible();
+    await expect(profile).toHaveValue("Any");
+    await profile.selectOption("");
+    await save.click();
+    await expect.poll(savedProfile, { timeout: 10_000 }).toBe("");
+  });
+
+  test("is said to be gone when Radarr no longer has it", async ({ page, request }) => {
+    await setConfig(request, "radarr_reference_quality_profile", "Renamed");
+    await gotoApp(page, "/settings");
+
+    await expect(page.getByText('There is no profile "Renamed" any more')).toBeVisible();
+  });
+
+  test("can be chosen for a saved *arr, while profiles are preferred", async ({
+    page,
+    request,
+  }) => {
+    const preferArr = page.locator("#prefer-arr-quality-profile");
+    const profiles = page.getByLabel(/^Quality profile for/);
+    await gotoApp(page, "/settings");
+    await expect(profiles).toHaveCount(2);
+    await preferArr.uncheck();
+    await expect(profiles).toHaveCount(0);
+
+    await deleteConfig(request, "radarr_url");
+    await deleteConfig(request, "sonarr_api_key");
+    await gotoApp(page, "/settings");
+    await expect(preferArr).toBeChecked();
+    await expect(profiles).toHaveCount(0);
+  });
+});
+
+/** What each tab's address is stored with */
+const CONNECTIONS = {
+  Jellyfin: ["jellyfin_url", "jellyfin_api_key"],
+  Radarr: ["radarr_url", "radarr_api_key"],
+  Sonarr: ["sonarr_url", "sonarr_api_key"],
+  qBittorrent: ["qbittorrent_url", "qbittorrent_username", "qbittorrent_password"],
+  General: ["smtp_host", "smtp_user", "smtp_password"],
+};
+
+test.describe("settings disconnecting", () => {
+  async function disconnectAll(request: APIRequestContext) {
+    await markUnconfigured(request);
+    const keys = ["email_notifications_enabled", "smtp_port", ...Object.values(CONNECTIONS).flat()];
+    for (const key of keys) await deleteConfig(request, key);
+  }
+
+  test.beforeEach(async ({ request }) => {
+    await disconnectAll(request);
+    await setConfig(request, "email_notifications_enabled", "true");
+  });
+
+  test.afterEach(async ({ request }) => {
+    await disconnectAll(request);
+  });
+
+  for (const tabs of [
+    ["Jellyfin", "Radarr"],
+    ["Sonarr", "qBittorrent", "General"],
+  ]) {
+    test(`emptying the address of ${tabs.join(", ")} disconnects nothing else`, async ({
+      page,
+      request,
+    }) => {
+      const gone: string[] = [];
+      const kept = ["plex_auth_token", "plex_server_name", "plex_server_url"];
+      for (const [tab, keys] of Object.entries(CONNECTIONS)) {
+        (tabs.includes(tab) ? gone : kept).push(...keys);
+      }
+      for (const key of gone) await setConfig(request, key, "saved");
+      await gotoApp(page, "/settings");
+      // Connected since the form was opened, which still shows them as empty
+      for (const key of kept) await setConfig(request, key, "saved");
+
+      for (const tab of tabs) {
+        await page.getByRole("button", { name: tab, exact: true }).click();
+        await page.locator(tab === "General" ? "#smtp-host" : "#url").fill("");
+        if (tab === "General") await page.locator("#enable-email-notifications").uncheck();
+      }
+      await page.getByRole("button", { name: "Save Configuration" }).click();
+
+      const stored = async () => Object.keys(await getConfig(request));
+      await expect
+        .poll(async () => (await stored()).filter((key) => gone.includes(key)))
+        .toEqual([]);
+      expect(await stored()).toEqual(expect.arrayContaining(kept));
+    });
+  }
+
+  test("connecting a service, and emptying the SMTP port, disconnects nothing", async ({
+    page,
+    request,
+  }) => {
+    for (const key of CONNECTIONS.General) await setConfig(request, key, "saved");
+    await setConfig(request, "smtp_port", "25");
+    await gotoApp(page, "/settings");
+
+    await page.locator("#smtp-port").fill("");
+    await page.getByRole("button", { name: "Radarr", exact: true }).click();
+    // As pasted, with spaces that the field does not show
+    await page.locator("#url").fill(" http://radarr.test ");
+    await page.locator("#api-key").fill("typed");
+    await page.getByRole("button", { name: "Save Configuration" }).click();
+
+    // The form shows 587 for a port that is not set
+    await expect.poll(async () => (await getConfig(request)).smtp_port).toBe("587");
+    const stored = await getConfig(request);
+    expect(stored).toMatchObject({ radarr_url: "http://radarr.test", smtp_host: "saved" });
+    expect(Object.keys(stored)).toEqual(
+      expect.arrayContaining([...CONNECTIONS.Radarr, ...CONNECTIONS.General])
+    );
   });
 });

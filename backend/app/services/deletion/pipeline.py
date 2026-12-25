@@ -6,6 +6,7 @@ import asyncio
 import logging
 import os
 import shutil
+from collections.abc import Collection
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Optional
@@ -14,12 +15,12 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
-from app.core.config import settings
 from app.models import DeletionHistory, DuplicateFile, DuplicateSet
 from app.models.duplicate import DuplicateStatus, MediaType
 from app.services.arr.client import ArrClientError
 from app.services.arr.helpers import follow_kept_copy_enabled, kept_file_is_in_item
 from app.services.media_server import (
+    MediaServer,
     MediaServerType,
     get_media_server,
     get_media_servers,
@@ -35,7 +36,11 @@ logger = logging.getLogger(__name__)
 # One deletion at a time, whether a set's own, Delete All or the scheduled one.
 # Two running together both work through the same set: each deletes its files
 # and records them, so the history and the Dashboard count every file twice.
+# A scan holds it too, as it stores what it read minutes before.
 deletion_lock = asyncio.Lock()
+# Held while a user changes what to keep, and while a deletion reads it. A change
+# is stored before a deletion reads it, or refused as one is running.
+keep_lock = asyncio.Lock()
 
 # Folders a release ships beside its video. They go with it once no other
 # video shares the directory.
@@ -51,6 +56,80 @@ class SetDeletion:
     errors: list[str] = field(default_factory=list)
     # Deleted, but with something worth knowing, such as an unconfigured *arr
     warnings: list[str] = field(default_factory=list)
+
+
+def _leads_to(path: str, others: Collection[str]) -> bool:
+    """Whether a path is the same file or folder as another, by any link or mount"""
+    return os.path.exists(path) and any(
+        os.path.samefile(path, other) for other in others
+    )
+
+
+def _steps(path: str) -> list[str]:
+    """Every folder and link that a path runs over, and the file it ends at"""
+    steps, here, names = [], "/", path.split("/")
+    while names:
+        step = os.path.normpath(os.path.join(here, names.pop(0)))
+        steps.append(step)
+        if os.path.islink(step):
+            target = os.readlink(step)
+            here = "/" if target.startswith("/") else here
+            names = target.split("/") + names
+        else:
+            here = step
+    return steps
+
+
+def _holds(folder: str, paths: Collection[str]) -> bool:
+    """Whether one of the paths is in a folder or runs over it"""
+    steps = [step for path in paths for step in _steps(path)]
+    return _leads_to(folder, steps) or any(
+        _leads_to(os.path.join(parent, name), steps)
+        for parent, folders, files in os.walk(folder)
+        for name in (*folders, *files)
+    )
+
+
+def _check_disk_is_as_scanned(
+    file: DuplicateFile,
+    kept_files: list[DuplicateFile],
+    unwanted_files: list[DuplicateFile],
+) -> None:
+    """
+    Refuse to delete a file when that could take a kept one, as the disk is now, or
+    when one of the set's files to delete was replaced: the new one can be better.
+
+    Plex and Jellyfin list the same files as two sets, which can keep different
+    copies: deleting through one can take the other's kept file. Since the scan,
+    files can also have been renamed or replaced, and a link or a second mount
+    can lead from a kept path to the file to delete.
+    """
+    if not kept_files or not all(
+        os.path.isfile(kept.file_path)
+        and os.path.getsize(kept.file_path) == kept.file_size
+        for kept in kept_files
+    ):
+        raise ValueError(
+            "a file to keep is not on disk as the scan found it. Scan again."
+        )
+
+    if any(
+        os.path.isfile(unwanted.file_path)
+        and os.path.getsize(unwanted.file_path) != unwanted.file_size
+        for unwanted in unwanted_files
+    ):
+        raise ValueError("a file to delete was replaced since the scan. Scan again.")
+
+    folder, name = os.path.split(file.file_path)
+    for step in [step for kept in kept_files for step in _steps(kept.file_path)]:
+        kept_folder, kept_name = os.path.split(step)
+        if (
+            _leads_to(file.file_path, [step])
+            and os.path.samefile(folder, kept_folder)
+            # Two names are one entry on a mount that ignores case: it lists one
+            and len({name, kept_name}.intersection(os.listdir(folder))) < 2
+        ):
+            raise ValueError("a file to keep is at its path now. Scan again.")
 
 
 class DeletionPipeline:
@@ -73,73 +152,37 @@ class DeletionPipeline:
         self.sonarr_service = SonarrService(db)
         # Library folders per media server, as the server reports them
         self._library_roots: dict[str, list[str]] = {}
+        # Kept for the run with their connections: Plex's can take half a minute
+        self._media_servers: dict[MediaServerType, MediaServer] = {}
+        # What the current file's stages skipped: a note for the result, not an
+        # error for the history
+        self._not_configured: list[str] = []
 
-    async def _library_root(
-        self, duplicate_file: DuplicateFile, located_path: Optional[str]
-    ) -> Optional[str]:
-        """
-        The library folder a file lives in, where this container sees it.
+    async def _media_server(self, server_type: MediaServerType) -> MediaServer:
+        """The run's one adapter for a media server"""
+        if server_type not in self._media_servers:
+            self._media_servers[server_type] = await get_media_server(
+                self.db, server_type
+            )
+        return self._media_servers[server_type]
 
-        Cleanup removes emptied folders up to it, never it: Radarr, Sonarr and
-        the media server all expect it to be there. It comes from the libraries
-        of the server that reported the file, so it is None when that server
-        cannot list them, and then no folder is removed.
-        """
-        if self.dry_run or not located_path:
-            return None
-
-        server_name = duplicate_file.duplicate_set.media_server
-        if server_name not in self._library_roots:
-            self._library_roots[server_name] = []
-            try:
-                server = await get_media_server(self.db, MediaServerType(server_name))
-                self._library_roots[server_name] = [
-                    path
-                    for library in await server.get_libraries()
-                    for path in await server.get_library_paths(library["title"])
-                ]
-            except Exception as e:
-                logger.warning(
-                    f"Leaving emptied folders in place: the library folders "
-                    f"of '{server_name}' are unknown ({e})"
-                )
-
-        # The innermost library holding the file. Below it, the server's path
-        # and the located one are the same, whatever each mounts it as.
-        server_path = duplicate_file.file_path
-        for root in sorted(
-            (path.rstrip("/") for path in self._library_roots[server_name]),
-            key=len,
-            reverse=True,
-        ):
-            below = server_path[len(root) :]
-            if server_path.startswith(root + "/") and located_path.endswith(below):
-                return located_path[: -len(below)]
-        return None
-
-    def _locate_file(self, server_path: str, size: int) -> Optional[str]:
-        """
-        Where a media server's file is in this container, or None.
-
-        The media server can mount the library elsewhere, so after the path
-        itself the longest tail of it under the media directory is tried, and
-        only taken at the size the server reported. A file is never looked up
-        by its name alone: other titles have files of the same name.
-        """
-        if os.path.isfile(server_path):
-            return server_path
-
-        parts = [part for part in server_path.split("/") if part]
-        for start in range(len(parts)):
-            candidate = os.path.join(settings.media_dir, *parts[start:])
-            if os.path.isfile(candidate) and os.path.getsize(candidate) == size:
-                logger.debug(f"Found {server_path} at {candidate}")
-                return candidate
-
-        logger.debug(
-            f"File not found (checked its path and {settings.media_dir}): {server_path}"
-        )
-        return None
+    async def _find_library_roots(self, server_name: str) -> None:
+        """Ask a media server for its library folders, once in a run"""
+        if self.dry_run or server_name in self._library_roots:
+            return
+        self._library_roots[server_name] = []
+        try:
+            server = await self._media_server(MediaServerType(server_name))
+            self._library_roots[server_name] = [
+                path
+                for library in await server.get_libraries()
+                for path in await server.get_library_paths(library["title"])
+            ]
+        except Exception as e:
+            logger.warning(
+                f"Leaving emptied folders in place: the library folders "
+                f"of '{server_name}' are unknown ({e})"
+            )
 
     def _remove(self, path: str) -> None:
         """Delete a file or directory tree, or on a dry run say it would."""
@@ -173,35 +216,62 @@ class DeletionPipeline:
             default=None,
         )
 
-    def _clean_up_after(self, video_path: str, library_root: Optional[str]) -> None:
+    def _clean_up_after(
+        self,
+        video_path: str,
+        library_roots: Collection[str],
+        kept_paths: Collection[str],
+    ) -> None:
         """
         Remove what a deleted video leaves behind.
 
         That is its own subtitles, .nfo and artwork and, once no other video
         shares the directory, the release's Sample/Subs/Proof/Extras folders
-        and the directories left empty, up to its library folder. A side file
-        belongs to the video with the longest name it extends, so a kept
-        version or an extra named after the deleted file keeps its own files.
+        and the directories left empty, up to a library folder: Radarr, Sonarr
+        and the media server expect that to be there. A side file belongs to
+        the video with the longest name it extends, so a kept version or an
+        extra named after the deleted file keeps its own files.
+
+        A series can be called "Extras" too: no such folder goes from a library
+        folder, nor one with a kept file in it.
         """
         directory, name = os.path.split(video_path)
         if not os.path.isdir(directory):
             return
 
+        libraries = [root for root in library_roots if os.path.isdir(root)]
+        # Unknown when the media server cannot list its libraries
+        in_library = any(
+            video_path.startswith(os.path.join(root, "")) for root in libraries
+        )
+
+        stay = [*libraries, *kept_paths]
+
         entries = os.listdir(directory)
         stem = os.path.splitext(name)[0]
-        other_stems = {
-            os.path.splitext(entry)[0]
+        # A media server lists more extensions than is_video_file() knows
+        videos = {
+            entry
             for entry in entries
-            if entry != name and is_video_file(entry)
+            if is_video_file(entry)
+            or _leads_to(os.path.join(directory, entry), kept_paths)
         }
+        other_stems = {os.path.splitext(entry)[0] for entry in videos if entry != name}
 
         for entry in entries:
             path = os.path.join(directory, entry)
             if os.path.isdir(path):
-                if not other_stems and entry.lower() in RELEASE_SUBDIRS:
+                if (
+                    not other_stems
+                    and entry.lower() in RELEASE_SUBDIRS
+                    and (self.dry_run or in_library)
+                    and not os.path.islink(path)
+                    and not _leads_to(directory, libraries)
+                    and not _holds(path, stay)
+                ):
                     self._discard(path)
             elif (
-                not is_video_file(entry)
+                entry not in videos
                 and stem not in other_stems
                 and self._owner(entry, other_stems | {stem}) == stem
             ):
@@ -214,13 +284,11 @@ class DeletionPipeline:
                 f"[DRY-RUN] Would remove {directory} and its parents once empty"
             )
             return
-        if library_root is None:
+        if not in_library:
             return
 
         try:
-            while directory.startswith(library_root + "/") and not os.listdir(
-                directory
-            ):
+            while not os.listdir(directory) and not _holds(directory, stay):
                 os.rmdir(directory)
                 logger.info(f"Removed empty directory: {directory}")
                 directory = os.path.dirname(directory)
@@ -236,6 +304,8 @@ class DeletionPipeline:
         the files an earlier attempt already deleted.
         """
         outcome = SetDeletion()
+        # Before anything is looked at or removed: it can take half a minute
+        await self._find_library_roots(duplicate_set.media_server)
         kept = [file for file in duplicate_set.files if file.keep]
         unwanted = [file for file in duplicate_set.files if not file.keep]
 
@@ -246,16 +316,6 @@ class DeletionPipeline:
             logger.info(f"  KEEPING (score {file.score}): {file.file_path}")
         for file in unwanted:
             logger.info(f"  DELETING (score {file.score}): {file.file_path}")
-
-        # Plex and Jellyfin list the same files as two sets, which can keep
-        # different copies: deleting through one can take the other's kept file
-        if not any(self._locate_file(file.file_path, file.file_size) for file in kept):
-            outcome.errors.append(
-                f"Deleted nothing from '{duplicate_set.title}': none of the files "
-                "to keep is on disk. Scan again."
-            )
-            logger.error(outcome.errors[0])
-            return outcome
 
         result = await self.db.execute(
             select(DeletionHistory.duplicate_file_id).where(
@@ -269,9 +329,10 @@ class DeletionPipeline:
             if file.id in already_deleted:
                 continue
             # Gone already when both servers list it and the other's set came first
-            located = self._locate_file(file.file_path, file.file_size)
-            links = os.stat(located).st_nlink if located else 0
+            on_disk = os.path.isfile(file.file_path)
+            links = os.stat(file.file_path).st_nlink if on_disk else 0
             try:
+                _check_disk_is_as_scanned(file, kept, unwanted)
                 history = await self.delete_file(file.id)
             except Exception as e:
                 outcome.errors.append(f"Failed to delete {file.file_path}: {e}")
@@ -284,15 +345,16 @@ class DeletionPipeline:
                 )
                 continue
 
-            if located and file.file_path not in self._counted_paths:
+            if on_disk and file.file_path not in self._counted_paths:
                 self._counted_paths.add(file.file_path)
                 outcome.files_deleted += 1
                 # A hardlink's data stays until its last link goes, as in a
                 # season pack that seeds on
                 if links - 1 - bool(history.qbit_torrent_hash) <= 0:
                     outcome.space_reclaimed += file.file_size
-            if history.error:
-                outcome.warnings.append(history.error)
+            note = "; ".join(filter(None, [*self._not_configured, history.error]))
+            if note:
+                outcome.warnings.append(note)
 
         for error in outcome.errors:
             logger.error(error)
@@ -311,6 +373,7 @@ class DeletionPipeline:
             duplicate_set.space_to_reclaim = outcome.space_reclaimed + sum(
                 file.file_size for file in unwanted if file.id in already_deleted
             )
+            await self.db.commit()
         return outcome
 
     async def delete_file(
@@ -329,6 +392,7 @@ class DeletionPipeline:
         Raises:
             ValueError: If file not found or already has deletion history
         """
+        self._not_configured = []
         result = await self.db.execute(
             select(DuplicateFile)
             .options(
@@ -383,7 +447,9 @@ class DeletionPipeline:
                 deleted_at=datetime.now(timezone.utc),
             )
             self.db.add(history)
-            await self.db.flush()
+            # Radarr or Sonarr can take its time to delete the file, and SQLite
+            # lets nobody else write while a write is open
+            await self.db.commit()
 
         try:
             await self._execute_deletion_stages(duplicate_file, history)
@@ -417,11 +483,9 @@ class DeletionPipeline:
         arr_type = None
         item_hash = None
         arr_media_id = None
-        kept_file = self._kept_file(duplicate_file)
-        # Resolved before any stage removes the file, so later stages still
-        # know where it lived.
-        located_path = self._locate_file(file_path, duplicate_file.file_size)
-        library_root = await self._library_root(duplicate_file, located_path)
+        kept_files = self._kept_files(duplicate_file)
+        # Asked before any stage removes the file
+        was_on_disk = os.path.isfile(file_path)
 
         try:
             # Stage 1: Remove from *arr and delete files
@@ -432,19 +496,25 @@ class DeletionPipeline:
 
             # Stage 2: Remove item from qBittorrent (deletes any remaining files)
             item_hash = await self._stage_qbittorrent_removal(
-                duplicate_file, history, located_path, kept_file
+                duplicate_file, history, kept_files
             )
             await self.db.commit()
 
             # Stage 3: Delete the file if it is still there, and its leftovers
             await self._stage_disk_removal(
-                file_path, history, located_path, library_root
+                file_path,
+                history,
+                was_on_disk,
+                self._library_roots.get(duplicate_file.duplicate_set.media_server, []),
+                [file.file_path for file in kept_files],
             )
             await self.db.commit()
 
             # Stage 4: Refresh the item on the media server that reported it, and
-            # tell every other server the file is gone
+            # tell every other server the file is gone. They can be slow to answer,
+            # so nothing is left uncommitted meanwhile: that would lock SQLite
             await self._stage_media_server_refresh(history, duplicate_file)
+            await self.db.commit()
             await self._tell_other_servers(duplicate_file)
 
             # Store metadata in history
@@ -454,21 +524,20 @@ class DeletionPipeline:
             await self.db.commit()
 
         except Exception as e:
-            logger.error(f"Deletion stage failed, attempting rollback: {e}")
-            await self._rollback_deletion(history, item_hash, arr_type, file_path)
+            # A dry run removed nothing, and its history was never saved
+            if not self.dry_run:
+                logger.error(f"Deletion stage failed, attempting rollback: {e}")
+                await self._rollback_deletion(history, item_hash, arr_type, file_path)
             raise
 
     @staticmethod
-    def _kept_file(duplicate_file: DuplicateFile) -> Optional[DuplicateFile]:
-        """The file kept in the set of the one being deleted, if there is one"""
-        return next(
-            (
-                file
-                for file in duplicate_file.duplicate_set.files
-                if file.keep and file.id != duplicate_file.id
-            ),
-            None,
-        )
+    def _kept_files(duplicate_file: DuplicateFile) -> list[DuplicateFile]:
+        """The files kept in the set of the one being deleted"""
+        return [
+            file
+            for file in duplicate_file.duplicate_set.files
+            if file.keep and file.id != duplicate_file.id
+        ]
 
     def _check_kept_copy_is_in_item(
         self, duplicate_file: DuplicateFile, item_path: str, arr_name: str
@@ -482,11 +551,11 @@ class DeletionPipeline:
         when that folder cannot be imported, and moves a series away from its
         other seasons. Nothing has been removed yet when this raises.
         """
-        kept_file = self._kept_file(duplicate_file)
-        if kept_file and not kept_file_is_in_item(item_path, kept_file.file_path):
+        kept_files = self._kept_files(duplicate_file)
+        if kept_files and not kept_file_is_in_item(item_path, kept_files[0].file_path):
             raise ValueError(
                 f"{arr_name} tracks {duplicate_file.file_path} in {item_path}, and "
-                f"the kept copy {kept_file.file_path} is in another folder. "
+                f"the kept copy {kept_files[0].file_path} is in another folder. "
                 "'Let Radarr/Sonarr Follow the Kept Copy' is off in Settings, so "
                 f"nothing was deleted. Point {arr_name} at the kept copy's folder "
                 "and rescan it, or keep the file it tracks."
@@ -496,8 +565,7 @@ class DeletionPipeline:
         self,
         duplicate_file: DuplicateFile,
         history: DeletionHistory,
-        located_path: Optional[str],
-        kept_file: Optional[DuplicateFile],
+        kept_files: list[DuplicateFile],
     ) -> Optional[str]:
         """
         Stage 2: Remove the file's torrent from qBittorrent, with its data
@@ -507,8 +575,8 @@ class DeletionPipeline:
 
         The torrent stays, and the disk stage removes just the file, when
         removing it would take more than this file:
-        - it is the torrent of the kept file, which a copy of the same name and
-          size also matches, and which should keep seeding
+        - it holds a kept file, by its path or, as the *arr can rename a file on
+          import, by its size
         - the torrent holds other videos too, as a season pack does
         - there is no kept file and this is the only torrent holding the file
 
@@ -518,7 +586,9 @@ class DeletionPipeline:
         file_path = duplicate_file.file_path
         try:
             match = await self.qbit_service.find_item_by_file_path(
-                located_path or file_path, duplicate_file.file_size
+                file_path,
+                duplicate_file.file_size,
+                duplicate_file.duplicate_set.media_type == MediaType.EPISODE,
             )
 
             if not match:
@@ -531,18 +601,20 @@ class DeletionPipeline:
                 )
                 return None
 
-            if kept_file:
-                kept_match = await self.qbit_service.find_item_by_file_path(
-                    kept_file.file_path, kept_file.file_size
+            kept_paths = [file.file_path for file in kept_files]
+            kept_sizes = [file.file_size for file in kept_files]
+            if any(
+                size in kept_sizes or _leads_to(path, kept_paths)
+                for path, size in match.files
+            ):
+                logger.info(
+                    f"Torrent {match.hash} holds a kept file. Leaving it in "
+                    "qBittorrent; the disk stage removes only this file."
                 )
-                if kept_match and kept_match.hash == match.hash:
-                    logger.info(
-                        f"Torrent {match.hash} holds the kept file. Leaving it in "
-                        "qBittorrent; the disk stage removes only this file."
-                    )
-                    history.deleted_from_qbit = True
-                    return None
-            elif match.count <= 1:
+                history.deleted_from_qbit = True
+                return None
+
+            if not kept_files and match.count <= 1:
                 # No kept file AND only 1 torrent - DANGER!
                 logger.warning(
                     f"Skipping qBittorrent deletion - only 1 torrent found and no other file to keep. "
@@ -577,13 +649,10 @@ class DeletionPipeline:
             return match.hash
 
         except ValueError as e:
-            # qBittorrent not configured - don't mark as success, record why it failed
             if "configuration not found" in str(e):
                 error_msg = "qBittorrent not configured"
                 logger.info(f"{error_msg}, skipping item removal for {file_path}")
-                history.error = (
-                    f"{history.error}; {error_msg}" if history.error else error_msg
-                )
+                self._not_configured.append(error_msg)
                 history.deleted_from_qbit = False
                 return None
             logger.error(f"qBittorrent removal failed: {e}")
@@ -699,16 +768,13 @@ class DeletionPipeline:
                 raise ValueError(f"Unknown media type: {media_type}")
 
         except ValueError as e:
-            # *arr service not configured
             if "configuration not found" in str(e):
                 service_name = "Radarr" if media_type == MediaType.MOVIE else "Sonarr"
                 error_msg = f"{service_name} not configured"
                 logger.info(
                     f"{error_msg}, will delete via qBittorrent and disk cleanup: {file_path}"
                 )
-                history.error = (
-                    f"{history.error}; {error_msg}" if history.error else error_msg
-                )
+                self._not_configured.append(error_msg)
                 history.deleted_from_arr = False
                 return None, None
             logger.error(f"*arr removal failed: {e}")
@@ -721,8 +787,9 @@ class DeletionPipeline:
         self,
         file_path: str,
         history: DeletionHistory,
-        located_path: Optional[str],
-        library_root: Optional[str] = None,
+        was_on_disk: bool,
+        library_roots: Collection[str] = (),
+        kept_paths: Collection[str] = (),
     ):
         """
         Stage 3: Delete the file if it is still on disk, then what it leaves behind
@@ -733,12 +800,13 @@ class DeletionPipeline:
         Args:
             file_path: The file's path as the media server reports it
             history: DeletionHistory record
-            located_path: Where the file was before any stage ran, None when
-                this container cannot see it
-            library_root: The library folder the file lives in, which emptied
-                folders are removed up to; None removes none
+            was_on_disk: Whether the file was there before any stage ran
+            library_roots: The library folders of the server that reported the
+                file, which emptied folders are removed up to; without the
+                file's own, none are
+            kept_paths: The files the set keeps
         """
-        if not located_path:
+        if not was_on_disk:
             if (
                 history.deleted_from_arr
                 or history.deleted_from_qbit
@@ -747,10 +815,7 @@ class DeletionPipeline:
                 history.deleted_from_disk = True
                 logger.info(f"Main file already deleted: {file_path}")
             else:
-                error_msg = (
-                    f"File not found for deletion (checked its path and "
-                    f"{settings.media_dir}): {file_path}"
-                )
+                error_msg = f"File not found for deletion: {file_path}"
                 logger.error(error_msg)
                 history.error = (
                     f"{history.error}; {error_msg}" if history.error else error_msg
@@ -758,18 +823,18 @@ class DeletionPipeline:
                 history.deleted_from_disk = False
             return
 
-        if os.path.isfile(located_path):
+        if os.path.isfile(file_path):
             # An *arr or qBittorrent delete can report success and leave the
             # file behind; the filesystem decides.
             if history.deleted_from_disk:
                 logger.warning(
                     f"An earlier stage reported this file deleted but it is "
-                    f"still on disk, removing it here: {located_path}"
+                    f"still on disk, removing it here: {file_path}"
                 )
             try:
-                self._remove(located_path)
+                self._remove(file_path)
             except OSError as e:
-                error_msg = f"Could not delete {located_path}: {e.strerror or e}"
+                error_msg = f"Could not delete {file_path}: {e.strerror or e}"
                 logger.error(error_msg)
                 history.error = (
                     f"{history.error}; {error_msg}" if history.error else error_msg
@@ -778,9 +843,9 @@ class DeletionPipeline:
                 return
 
         try:
-            self._clean_up_after(located_path, library_root)
+            self._clean_up_after(file_path, library_roots, kept_paths)
         except OSError as e:
-            logger.warning(f"Could not clean up after {located_path}: {e}")
+            logger.warning(f"Could not clean up after {file_path}: {e}")
         history.deleted_from_disk = True
 
     async def _deleted_through_another_set(self, file_path: str) -> bool:
@@ -907,10 +972,6 @@ class DeletionPipeline:
         Returns:
             arr_media_id if found in any deletion history, None otherwise
         """
-        from sqlalchemy import select
-        from app.models.duplicate import DuplicateFile
-        from app.models.history import DeletionHistory
-
         try:
             # Find any deletion history from this duplicate set that has arr_media_id
             stmt = (
@@ -974,7 +1035,7 @@ class DeletionPipeline:
             return
 
         try:
-            server = await get_media_server(self.db, server_type)
+            server = await self._media_server(server_type)
 
             if await server.refresh_item(duplicate_set.item_id):
                 history.media_server_refreshed = True
@@ -1009,9 +1070,10 @@ class DeletionPipeline:
         """
         path = duplicate_file.file_path
         owner = duplicate_file.duplicate_set.media_server
-        for server in await get_media_servers(self.db):
-            if server.type.value == owner:
+        for configured in await get_media_servers(self.db):
+            if configured.type.value == owner:
                 continue
+            server = self._media_servers.setdefault(configured.type, configured)
             if self.dry_run:
                 logger.info(f"[DRY-RUN] Would tell {server.type.value} {path} is gone")
             elif await server.refresh_path(path):

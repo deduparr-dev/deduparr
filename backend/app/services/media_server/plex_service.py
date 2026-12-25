@@ -1,8 +1,10 @@
 """
 Plex service for interacting with Plex Media Server
-Uses OAuth PIN authentication via plex.tv with token encryption
+Uses OAuth PIN authentication via plex.tv with token encryption, and reaches the
+server at its configured URL, or through plex.tv when none is set
 """
 
+import asyncio
 import logging
 import os
 import time
@@ -66,8 +68,6 @@ class PlexConnectionTestResult(TypedDict):
     """Connection test result"""
 
     success: bool
-    username: str
-    email: str
     server_name: str
     version: str
     platform: str
@@ -118,7 +118,8 @@ class PlexAuthService:
                 "X-Plex-Device-Name": "Deduparr Web",
             }
 
-            response = requests.post(
+            response = await asyncio.to_thread(
+                requests.post,
                 "https://plex.tv/api/v2/pins",
                 headers=headers,
                 json={"strong": True},
@@ -190,7 +191,8 @@ class PlexAuthService:
                 "X-Plex-Client-Identifier": cached_pin["client_id"],
             }
 
-            response = requests.get(
+            response = await asyncio.to_thread(
+                requests.get,
                 f"https://plex.tv/api/v2/pins/{pin_id}",
                 headers=headers,
                 timeout=10,
@@ -257,10 +259,12 @@ class PlexAuthService:
                 logger.info(f"Using token as-is, decryption failed: {type(e).__name__}")
                 token_to_use = auth_token
 
-            account = MyPlexAccount(token=token_to_use)
+            resources = await asyncio.to_thread(
+                lambda: MyPlexAccount(token=token_to_use).resources()
+            )
             servers = []
 
-            for resource in account.resources():
+            for resource in resources:
                 if resource.product == "Plex Media Server":
                     servers.append(
                         {
@@ -295,6 +299,7 @@ class PlexService:
         self,
         encrypted_token: Optional[str] = None,
         server_name: Optional[str] = None,
+        server_url: Optional[str] = None,
     ):
         """
         Initialize Plex service
@@ -302,9 +307,11 @@ class PlexService:
         Args:
             encrypted_token: Encrypted plex.tv OAuth token
             server_name: Name of the Plex server to connect to
+            server_url: Where to reach the server; plex.tv finds it when None
         """
         self.encrypted_token = encrypted_token or settings.plex_auth_token
         self.server_name = server_name or getattr(settings, "plex_server_name", None)
+        self.server_url = server_url
         self._server: Optional[PlexServer] = None
         self._account: Optional[MyPlexAccount] = None
         self._decrypted_token: Optional[str] = None
@@ -350,6 +357,23 @@ class PlexService:
 
     def _get_server(self) -> PlexServer:
         """Get or create Plex server connection with retry logic and graceful degradation"""
+        if self._server is None and self.server_url:
+            # The configured address, with no plex.tv sign-in, discovery or relay
+            token = self._get_decrypted_token()
+            try:
+                self._server = PlexServer(
+                    baseurl=self.server_url, token=token, timeout=10
+                )
+                logger.info(f"Connected to Plex server at {self.server_url}")
+            except Unauthorized:
+                raise ValueError(
+                    f"The Plex server at {self.server_url} refused the token"
+                )
+            except Exception as e:
+                raise PlexConnectionError(
+                    f"Could not connect to Plex at {self.server_url}: {e}"
+                )
+
         if self._server is None:
             account = self._get_account()
             decrypted_token = self._get_decrypted_token()
@@ -453,6 +477,11 @@ class PlexService:
 
         return self._server
 
+    def _forget_lost_connection(self, error: Exception) -> None:
+        """Have the next call connect again, unless Plex answered: an item can be gone"""
+        if isinstance(error, requests.exceptions.RequestException):
+            self._server = None
+
     def sign_out(self) -> None:
         """Have plex.tv revoke the token. The account's other sign-ins keep working."""
         self._get_account().signout()
@@ -462,13 +491,10 @@ class PlexService:
     ) -> Union[PlexConnectionTestResult, PlexConnectionTestError]:
         """Test connection to Plex server"""
         try:
-            account = self._get_account()
             server = self._get_server()
 
             return {
                 "success": True,
-                "username": account.username,
-                "email": account.email,
                 "server_name": server.friendlyName,
                 "version": server.version,
                 "platform": server.platform,
@@ -510,6 +536,7 @@ class PlexService:
             return libraries
         except Exception as e:
             logger.error(f"Failed to get Plex libraries: {str(e)}")
+            self._forget_lost_connection(e)
             raise
 
     def get_library(self, library_name: str) -> LibrarySection:
@@ -529,6 +556,7 @@ class PlexService:
             raise ValueError(f"Library '{library_name}' not found")
         except Exception as e:
             logger.error(f"Failed to get library '{library_name}': {str(e)}")
+            self._forget_lost_connection(e)
             raise
 
     def refresh_library(self, library_name: str) -> bool:
@@ -548,6 +576,7 @@ class PlexService:
             return True
         except Exception as e:
             logger.error(f"Failed to refresh library '{library_name}': {str(e)}")
+            self._forget_lost_connection(e)
             return False
 
     def refresh_item(self, item_id: str) -> bool:
@@ -575,6 +604,7 @@ class PlexService:
             return True
         except Exception as e:
             logger.error(f"Failed to refresh Plex item {item_id}: {str(e)}")
+            self._forget_lost_connection(e)
             return False
 
     def refresh_path(self, path: str) -> bool:
@@ -602,4 +632,5 @@ class PlexService:
             return False
         except Exception as e:
             logger.error(f"Failed to scan {folder} in Plex: {e}")
+            self._forget_lost_connection(e)
             return False

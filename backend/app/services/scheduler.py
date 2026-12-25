@@ -18,7 +18,7 @@ from app.core.config import ScanIntervalHours, ScanScheduleMode, ScanTime, setti
 from app.core.database import AsyncSessionLocal
 from app.models import Config
 from app.services.media_server import get_media_servers
-from app.services.scan.runner import run_scan
+from app.services.scan.runner import run_scan, scan_lock
 
 logger = logging.getLogger(__name__)
 
@@ -80,7 +80,7 @@ class ScanScheduler:
                     return
 
                 totals = await run_scan(db)
-                if not totals.libraries_scanned:
+                if not totals.libraries_scanned and not totals.skipped:
                     logger.warning("No libraries selected - skipping scheduled scan")
                     return
 
@@ -94,13 +94,7 @@ class ScanScheduler:
                         send_scan_complete_email,
                     )
 
-                    await send_scan_complete_email(
-                        db=db,
-                        duplicates_found=totals.duplicates_found,
-                        sets_created=totals.sets_created,
-                        sets_existing=totals.sets_updated,
-                        libraries_scanned=totals.libraries_scanned,
-                    )
+                    await send_scan_complete_email(db, totals)
                 except Exception as e:
                     logger.warning(f"Failed to send scheduled scan email: {e}")
 
@@ -135,14 +129,20 @@ class ScanScheduler:
 
     async def _run_scheduled_deletion(self):
         """Execute scheduled deletion of approved duplicates"""
-        from app.services.deletion.pipeline import deletion_lock
+        from app.services.deletion.pipeline import deletion_lock, keep_lock
 
         logger.info("Starting scheduled deletion")
-        if deletion_lock.locked():
-            logger.info("A deletion is running - the scheduled one waits for it")
+        waits = any(lock.locked() for lock in (scan_lock, deletion_lock, keep_lock))
+        if waits:
+            logger.info("The duplicate sets are in use - waiting for them")
 
         # It waits instead of being refused, as nobody is there to start it again
         async with deletion_lock, AsyncSessionLocal() as db:
+            async with keep_lock:
+                pass
+            if waits and not (await load_schedule(db)).enable_scheduled_deletion:
+                logger.info("Scheduled deletion was switched off meanwhile")
+                return
             try:
                 from app.services.deletion.scheduled import ScheduledDeletionService
 

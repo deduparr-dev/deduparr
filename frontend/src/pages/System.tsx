@@ -1,19 +1,17 @@
 import { useQuery } from "@tanstack/react-query";
 import { systemAPI } from "@/services/api";
-import { PageContainer, PageHeader, ContentGrid } from "@/components/DefaultPageLayout";
+import {
+  PageContainer,
+  PageHeader,
+  PagePlaceholder,
+  ContentGrid,
+} from "@/components/DefaultPageLayout";
 import { Card } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { RefreshCw, Server, Database, Activity, Package, ExternalLink } from "lucide-react";
 import { useState } from "react";
-
-function formatBytes(bytes: number): string {
-  if (bytes === 0) return "0 Bytes";
-  const k = 1024;
-  const sizes = ["Bytes", "KB", "MB", "GB", "TB"];
-  const i = Math.floor(Math.log(bytes) / Math.log(k));
-  return Math.round((bytes / Math.pow(k, i)) * 100) / 100 + " " + sizes[i];
-}
+import { formatBytes } from "@/lib/utils";
 
 function formatUptime(seconds: number | null): string {
   if (!seconds) return "Unknown";
@@ -93,12 +91,8 @@ export default function System() {
 
   const isPending = versionPending || systemPending || appPending || logsPending;
 
-  if (isPending && !versionInfo && !systemInfo) {
-    return (
-      <div className="flex items-center justify-center h-96">
-        <div className="text-muted-foreground">Loading system information...</div>
-      </div>
-    );
+  if (!versionInfo && !systemInfo && !appInfo && !logsData) {
+    return <PagePlaceholder isPending={isPending} />;
   }
 
   return (
@@ -287,7 +281,7 @@ export default function System() {
               href="https://github.com/deduparr-dev/deduparr"
               target="_blank"
               rel="noopener noreferrer"
-              className="flex items-center justify-between hover:text-primary transition-colors"
+              className="flex items-center justify-between hover:underline"
             >
               <span className="text-muted-foreground">GitHub Repository</span>
               <ExternalLink className="w-4 h-4" />
@@ -296,7 +290,7 @@ export default function System() {
               href="https://github.com/deduparr-dev/deduparr/issues/new"
               target="_blank"
               rel="noopener noreferrer"
-              className="flex items-center justify-between hover:text-primary transition-colors"
+              className="flex items-center justify-between hover:underline"
             >
               <span className="text-muted-foreground">Report Issue</span>
               <ExternalLink className="w-4 h-4" />
@@ -305,7 +299,7 @@ export default function System() {
               href="https://github.com/deduparr-dev/deduparr/blob/main/README.md"
               target="_blank"
               rel="noopener noreferrer"
-              className="flex items-center justify-between hover:text-primary transition-colors"
+              className="flex items-center justify-between hover:underline"
             >
               <span className="text-muted-foreground">Documentation</span>
               <ExternalLink className="w-4 h-4" />

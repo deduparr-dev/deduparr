@@ -1,11 +1,11 @@
 # Core dependencies
-fastapi==0.165.0
-uvicorn[standard]==0.54.0
+fastapi==0.168.3
+uvicorn[standard]==0.58.0
 pydantic==2.14.4
-pydantic-settings==2.16.3
+pydantic-settings==2.16.4
 
 # Database
-sqlalchemy==2.1.9
+sqlalchemy==2.1.10
 alembic==1.20.1
 aiosqlite==0.22.1
 asyncpg==0.32.0  # For PostgreSQL support
@@ -22,9 +22,9 @@ apscheduler==3.11.3
 
 # Utilities
 python-dotenv==1.2.4
-pyyaml==6.0.4
-python-multipart==0.0.34
-cryptography==50.0.2  # For token encryption
+pyyaml==6.0.5
+python-multipart==0.0.37
+cryptography==51.0.1  # For token encryption
 itsdangerous==2.2.0  # Reads tokens stored signed, before they were encrypted
 psutil==7.2.2  # For system information
 
@@ -32,6 +32,6 @@ psutil==7.2.2  # For system information
 pytest==9.2.0
 pytest-asyncio==1.5.0
 pytest-cov==7.1.0
-black==26.10.1
-ruff==0.17.6
-mypy==2.4.1
+black==26.12.0
+ruff==0.17.8
+mypy==2.5.0

@@ -93,6 +93,28 @@ async def test_sonarr_client_delete_reads_an_answer_without_a_body():
 
 
 @pytest.mark.asyncio
+async def test_sonarr_client_asks_api_v3_only(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Sonarr 5 has a v5 beside it, which Deduparr is not tested with: it was asked
+    first, and used when it answered.
+    """
+    asked: list[str] = []
+
+    async def sonarr(
+        _: httpx.AsyncClient, request: httpx.Request, **kwargs: object
+    ) -> httpx.Response:
+        asked.append(request.url.path)
+        return httpx.Response(200, json=[], request=request)
+
+    monkeypatch.setattr(httpx.AsyncClient, "send", sonarr)
+
+    assert await SonarrClient("http://sonarr:8989", "key").get_series() == []
+    assert asked == ["/api/v3/series"]
+
+
+@pytest.mark.asyncio
 async def test_find_episode_by_file_path_not_found(test_db):
     """Test finding episode when file doesn't match any episodes"""
     config_url = Config(key="sonarr_url", value="http://localhost:8989")

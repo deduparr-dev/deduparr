@@ -88,6 +88,18 @@ class TestScoringEngine:
         score = scoring_engine._score_audio_codec(metadata)
         assert score == 1000
 
+    def test_dts_scores_the_same_from_both_servers(
+        self, scoring_engine: ScoringEngine
+    ) -> None:
+        """Each server has a set of the same files, and has to keep the same one"""
+        dts, by_plex, dts_hd, dts_hd_by_plex = (
+            scoring_engine._score_audio_codec(
+                MediaMetadata(file_path="/m/Film.mkv", file_size=1, audio_codec=codec)
+            )
+            for codec in ("dts", "dca", "dts-hd ma", "dca-ma")
+        )
+        assert dts_hd == dts_hd_by_plex > dts == by_plex > 0
+
     def test_score_file_size(self, scoring_engine):
         """Test file size scoring"""
         # 10 GB file
@@ -173,6 +185,13 @@ class TestScoringEngine:
 
         score = scoring_engine._apply_custom_rules(metadata, custom_rules)
         assert score == 1500  # Only PROPER matches, REPACK doesn't, ignored is disabled
+
+    def test_a_custom_rule_keeps_its_escapes(self, scoring_engine):
+        """Lowercased, \\W is \\w: the rule was ignored, and the other file was kept."""
+        metadata = MediaMetadata(file_path="/movies/Movie.repack.mkv", file_size=1)
+        rule = {"pattern": r"\WREPACK\W", "score_modifier": 1500, "enabled": True}
+
+        assert scoring_engine._apply_custom_rules(metadata, [rule]) == 1500
 
     def test_rank_duplicates(self, scoring_engine):
         """Test ranking duplicate files"""

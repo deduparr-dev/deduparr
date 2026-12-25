@@ -5,6 +5,7 @@ Scan routes for triggering and managing duplicate detection
 import json
 import logging
 import os
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Dict, List, Optional
 
@@ -15,24 +16,24 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.api.deps import get_db
-from app.models import DuplicateFile, DuplicateSet, ScoringRule
+from app.models import DuplicateFile, DuplicateSet
 from app.services.stats_service import pending_unwanted_files
 from app.models.duplicate import DuplicateStatus, MediaType, encode_inode
-from app.services.deletion.pipeline import DeletionPipeline, deletion_lock
+from app.services.deletion.pipeline import DeletionPipeline, deletion_lock, keep_lock
 from app.services.deletion.scheduled import ScheduledDeletionService
-from app.services.scan.disk_scan import (
-    DiskScanConfig,
-    DiskScanService,
-    DuplicateDetectionStrategy,
-    HardlinkHandling,
-)
+from app.services.scan.disk_scan import DiskScanService
 from app.services.media_server import (
     MediaServer,
     MediaServerType,
     get_media_servers,
     save_selected_libraries,
 )
-from app.services.scan.runner import run_scan
+from app.services.scan.runner import (
+    ALREADY_RUNNING,
+    get_custom_scoring_rules,
+    run_scan,
+    scan_lock,
+)
 from app.services.scan.scoring_engine import ScoringEngine
 
 logger = logging.getLogger(__name__)
@@ -127,21 +128,6 @@ async def get_configured_media_servers(db: AsyncSession) -> List[MediaServer]:
     return servers
 
 
-async def get_custom_scoring_rules(db: AsyncSession) -> List[dict]:
-    """Get enabled custom scoring rules from database"""
-    result = await db.execute(select(ScoringRule).where(ScoringRule.enabled))
-    rules = result.scalars().all()
-
-    return [
-        {
-            "pattern": rule.pattern,
-            "score_modifier": rule.score_modifier,
-            "enabled": rule.enabled,
-        }
-        for rule in rules
-    ]
-
-
 @router.post("/start", response_model=ScanResponse)
 async def start_scan(
     scan_request: ScanRequest,
@@ -154,7 +140,8 @@ async def start_scan(
     cover the same libraries as the last manual one.
     """
     await get_configured_media_servers(db)
-    if scan_request.libraries is not None:
+    # Not when it is refused: the scan that runs can still have to read its own
+    if scan_request.libraries is not None and not scan_lock.locked():
         await save_selected_libraries(db, scan_request.libraries)
     totals = await run_scan(db)
 
@@ -296,12 +283,28 @@ def _with_notes(message: str, notes: List[str], dry_run: bool) -> str:
 DELETION_RUNNING = "A deletion is already running"
 
 
-@asynccontextmanager
-async def _one_deletion_at_a_time():
-    """Hold the deletion lock, or refuse at once while another deletion has it."""
+def _refuse_while_sets_change() -> None:
+    # First, as a scan holds the deletion lock too
+    if scan_lock.locked():
+        raise HTTPException(status_code=409, detail=ALREADY_RUNNING)
     if deletion_lock.locked():
         raise HTTPException(status_code=409, detail=DELETION_RUNNING)
+
+
+@asynccontextmanager
+async def _one_deletion_at_a_time():
+    """Hold the deletion lock, or refuse at once while a scan or a deletion has it."""
+    _refuse_while_sets_change()
     async with deletion_lock:
+        yield
+
+
+async def before_any_deletion() -> AsyncIterator[None]:
+    """Have a deletion or scan that starts wait for the request, or refuse during one."""
+    # At once, and again after a wait
+    _refuse_while_sets_change()
+    async with keep_lock:
+        _refuse_while_sets_change()
         yield
 
 
@@ -316,7 +319,7 @@ async def delete_all_duplicate_sets(
     Which file survives is whatever the scan already marked as keep, so the
     criteria are the scoring rules and the optional *arr quality profile
     preference. Runs the same pipeline as the scheduled deletion, and is
-    refused with a 409 while another deletion runs.
+    refused with a 409 while another deletion or a scan runs.
 
     Args:
         delete_request: Contains dry_run flag (default True for safety)
@@ -343,6 +346,21 @@ async def delete_all_duplicate_sets(
     )
 
 
+async def _get_set(set_id: int, db: AsyncSession) -> DuplicateSet:
+    """A duplicate set with its files"""
+    result = await db.execute(
+        select(DuplicateSet)
+        .options(selectinload(DuplicateSet.files))
+        .where(DuplicateSet.id == set_id)
+    )
+    duplicate_set = result.scalar_one_or_none()
+
+    if not duplicate_set:
+        raise HTTPException(status_code=404, detail=f"Duplicate set {set_id} not found")
+
+    return duplicate_set
+
+
 @router.post("/duplicates/{set_id}/delete", response_model=DeleteResponse)
 async def delete_duplicate_set(
     set_id: int,
@@ -352,7 +370,7 @@ async def delete_duplicate_set(
     """
     Delete duplicate files from a set, keeping only the highest-scored file
 
-    Refused with a 409 while another deletion runs.
+    Refused with a 409 while another deletion or a scan runs.
 
     Args:
         set_id: ID of the duplicate set
@@ -362,17 +380,8 @@ async def delete_duplicate_set(
         DeleteResponse with deletion results
     """
     async with _one_deletion_at_a_time():
-        result = await db.execute(
-            select(DuplicateSet)
-            .options(selectinload(DuplicateSet.files))
-            .where(DuplicateSet.id == set_id)
-        )
-        duplicate_set = result.scalar_one_or_none()
-
-        if not duplicate_set:
-            raise HTTPException(
-                status_code=404, detail=f"Duplicate set {set_id} not found"
-            )
+        async with keep_lock:
+            duplicate_set = await _get_set(set_id, db)
 
         if duplicate_set.status == DuplicateStatus.PROCESSED:
             raise HTTPException(
@@ -387,8 +396,6 @@ async def delete_duplicate_set(
         outcome = await DeletionPipeline(db, dry_run=delete_request.dry_run).delete_set(
             duplicate_set
         )
-        if not delete_request.dry_run:
-            await db.commit()
 
     message = (
         f"{'[DRY-RUN] Would delete' if delete_request.dry_run else 'Deleted'} "
@@ -415,15 +422,7 @@ async def preview_deletion(
 
     Returns detailed information about which files would be kept vs deleted
     """
-    result = await db.execute(
-        select(DuplicateSet)
-        .options(selectinload(DuplicateSet.files))
-        .where(DuplicateSet.id == set_id)
-    )
-    duplicate_set = result.scalar_one_or_none()
-
-    if not duplicate_set:
-        raise HTTPException(status_code=404, detail=f"Duplicate set {set_id} not found")
+    duplicate_set = await _get_set(set_id, db)
 
     files_to_keep = []
     files_to_delete = []
@@ -475,7 +474,10 @@ class UpdateFileKeepResponse(BaseModel):
     space_to_reclaim: int
 
 
-@router.patch("/duplicates/{set_id}/files/{file_id}")
+@router.patch(
+    "/duplicates/{set_id}/files/{file_id}",
+    dependencies=[Depends(before_any_deletion)],
+)
 async def update_file_keep_flag(
     set_id: int,
     file_id: int,
@@ -491,17 +493,9 @@ async def update_file_keep_flag(
     Validation:
     - At least one file must remain marked as keep=True
     - Cannot modify files in PROCESSED sets
+    - Refused with a 409 while a deletion or a scan runs
     """
-    # Fetch the duplicate set with files
-    result = await db.execute(
-        select(DuplicateSet)
-        .options(selectinload(DuplicateSet.files))
-        .where(DuplicateSet.id == set_id)
-    )
-    duplicate_set = result.scalar_one_or_none()
-
-    if not duplicate_set:
-        raise HTTPException(status_code=404, detail=f"Duplicate set {set_id} not found")
+    duplicate_set = await _get_set(set_id, db)
 
     if duplicate_set.status == DuplicateStatus.PROCESSED:
         raise HTTPException(
@@ -640,13 +634,7 @@ async def dev_disk_scan(
             total_sets=0,
         )
 
-    # Initialize disk scan service with NAME_ONLY strategy
-    disk_config = DiskScanConfig(
-        strategy=DuplicateDetectionStrategy.NAME_ONLY,
-        hardlink_handling=HardlinkHandling.EXCLUDE,
-        enable_checksum=False,
-    )
-    disk_service = DiskScanService(config=disk_config)
+    disk_service = DiskScanService()
 
     # Scan based on media type
     media_type = MediaType.MOVIE if request.media_type == "movie" else MediaType.EPISODE

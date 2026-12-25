@@ -6,18 +6,12 @@ import { statsAPI } from "@/services/api";
 import {
   PageContainer,
   PageHeader,
+  PagePlaceholder,
   StatsGrid,
   StatCard,
   ContentGrid,
 } from "@/components/DefaultPageLayout";
-
-function formatBytes(bytes: number): string {
-  if (bytes === 0) return "0 Bytes";
-  const k = 1024;
-  const sizes = ["Bytes", "KB", "MB", "GB", "TB"];
-  const i = Math.floor(Math.log(bytes) / Math.log(k));
-  return Math.round((bytes / Math.pow(k, i)) * 100) / 100 + " " + sizes[i];
-}
+import { formatBytes } from "@/lib/utils";
 
 interface DeletionBadge {
   variant: "default" | "destructive" | "outline";
@@ -32,7 +26,7 @@ function deletionBadge(isComplete: boolean, hasError: boolean): DeletionBadge {
   if (hasError) {
     return {
       variant: "outline",
-      className: "border-warning-border bg-warning-light text-warning-foreground",
+      className: "border-warning-border bg-warning-light",
       text: "Partial",
     };
   }
@@ -58,10 +52,10 @@ export default function Dashboard() {
     staleTime: 10 * 60 * 1000, // Cache for 10 minutes
   });
 
-  // Fetch recent activity (get all for accurate counts) with 10-minute cache
+  // Fetch recent activity with 10-minute cache
   const { data: activities = [], isPending: activitiesPending } = useQuery({
     queryKey: ["recentActivity"],
-    queryFn: () => statsAPI.getRecentActivity(1000), // Fetch all activities for stats
+    queryFn: () => statsAPI.getRecentActivity(1000),
     staleTime: 10 * 60 * 1000, // Cache for 10 minutes
   });
 
@@ -72,23 +66,8 @@ export default function Dashboard() {
     staleTime: 10 * 60 * 1000, // Cache for 10 minutes
   });
 
-  if (statsPending || activitiesPending || deletionsPending) {
-    return (
-      <div className="flex items-center justify-center h-96">
-        <div className="text-muted-foreground">Loading dashboard...</div>
-      </div>
-    );
-  }
-
-  if (!stats) {
-    return (
-      <div className="flex items-center justify-center h-96">
-        <div className="text-muted-foreground">No data available</div>
-      </div>
-    );
-  }
-
-  const pending = activities.filter((a) => a.status === "pending");
+  const isPending = statsPending || activitiesPending || deletionsPending;
+  if (isPending || !stats) return <PagePlaceholder isPending={isPending} />;
 
   return (
     <PageContainer>
@@ -99,13 +78,13 @@ export default function Dashboard() {
       <StatsGrid columns={4}>
         <StatCard
           title="Movies"
-          value={pending.filter((a) => a.media_type === "movie").length}
+          value={stats.pending_movies}
           subtitle="Duplicate movie sets"
           icon={Film}
         />
         <StatCard
           title="TV Shows"
-          value={pending.filter((a) => a.media_type === "episode").length}
+          value={stats.pending_episodes}
           subtitle="Duplicate episode sets"
           icon={Tv}
         />
@@ -134,7 +113,7 @@ export default function Dashboard() {
               <div
                 key={activity.id}
                 data-testid={`activity-${activity.id}`}
-                className="flex flex-col sm:flex-row sm:items-start sm:justify-between p-3 md:p-4 rounded-lg border bg-card hover:bg-accent/50 transition-colors gap-2"
+                className="flex flex-col sm:flex-row sm:items-start sm:justify-between p-3 md:p-4 rounded-lg border bg-card gap-2"
               >
                 <div className="flex-1 min-w-0">
                   <div className="font-medium text-sm md:text-base break-words">
@@ -168,7 +147,7 @@ export default function Dashboard() {
               return (
                 <div
                   key={deletion.id}
-                  className="flex flex-col sm:flex-row sm:items-start sm:justify-between p-3 md:p-4 rounded-lg border bg-card hover:bg-accent/50 transition-colors gap-2"
+                  className="flex flex-col sm:flex-row sm:items-start sm:justify-between p-3 md:p-4 rounded-lg border bg-card gap-2"
                 >
                   <div className="flex-1 min-w-0">
                     <div

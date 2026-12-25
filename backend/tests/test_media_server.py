@@ -1,9 +1,12 @@
 """Tests for the media server contract and its two adapters"""
 
 import os
+import threading
+from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from plexapi.exceptions import Unauthorized
 
 from app.models import Config
 from app.services.media_server import (
@@ -19,6 +22,10 @@ from app.services.media_server.file_probe import (
 )
 from app.services.media_server.jellyfin_adapter import JellyfinAdapter
 from app.services.media_server.plex_adapter import PlexAdapter
+from app.services.media_server.plex_service import PlexAuthService
+from app.services.setup_service import SetupService
+from app.services.shared.security import pin_cache
+from tests.conftest import encrypt_test_password
 
 
 def test_server_patterns_do_not_discard_titles_containing_extra():
@@ -170,6 +177,139 @@ async def test_plex_adapter_titles_episodes_with_season_and_number(test_db, tmp_
         groups = await adapter.find_duplicate_episodes("Shows")
 
     assert groups[0].title == "Example Show - S01E02 - Pilot"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "second, copies", [(None, set()), ("E02", {"E02"}), ("E02-sample", set())]
+)
+async def test_plex_adapter_finds_the_other_episodes_of_a_file(test_db, second, copies):
+    """Plex lists a file with two episodes under both, once it has read the disk."""
+
+    def episode(number, *names):
+        media = [_plex_media(name, 1, "720p") for name in names]
+        item = MagicMock(ratingKey=number, seasonNumber=1, episodeNumber=number)
+        item.media = media[:2]
+        item.reload.side_effect = lambda **_: setattr(item, "media", media)
+        return item
+
+    library = MagicMock()
+    library.search.return_value = [
+        episode(1, "E01", "E01 480p", "E01-E02"),
+        episode(2, "E01-E02", *([second] if second else [])),
+    ]
+    adapter = PlexAdapter(test_db)
+    adapter._library = AsyncMock(return_value=library)
+
+    await adapter.find_duplicate_episodes("Shows")
+
+    assert list(adapter.shared_files) == ["E01-E02"]
+    found = adapter.shared_files["E01-E02"]
+    assert copies in found and {"E01", "E01 480p"} in found and len(found) == 2
+
+    # What another library says of the same file comes on top
+    library.search.return_value = [episode(3, "E01-E02"), episode(4, "E01-E02")]
+    await adapter.find_duplicate_episodes("More shows")
+    assert found[2:] == [set(), set()]
+
+
+def _jellyfin_library(test_db, items, versions):
+    """
+    An adapter for a library of these items, and of these versions of them, with
+    their files in the working directory
+    """
+    for item in items:
+        for source in item.get("MediaSources", []):
+            Path(source["Path"]).touch()
+    adapter = JellyfinAdapter(test_db)
+    adapter._libraries = [{"Name": "Library", "ItemId": "lib"}]
+    adapter._api = MagicMock()
+
+    def page(include_item_types, **_):
+        found = [item for item in items if item["Type"] == include_item_types]
+        return {"Items": found, "TotalRecordCount": len(found)}
+
+    adapter._api.get_user_items.side_effect = page
+    adapter._api.get_item.side_effect = versions.__getitem__
+    return adapter
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "second, copies", [(None, set()), ("E02", {"E02"}), ("E02-sample", set())]
+)
+async def test_jellyfin_adapter_finds_the_other_episodes_of_a_file(
+    test_db, tmp_path, monkeypatch, second, copies
+):
+    """
+    Jellyfin lists a file with several episodes as a version of the first one only,
+    and says on that version's own item where it ends.
+    """
+
+    def item(item_id, number, *paths, series="show", season=1, **more):
+        return {
+            "Id": item_id,
+            "Type": "Episode",
+            "SeriesId": series,
+            "ParentIndexNumber": season,
+            "IndexNumber": number,
+            "MediaSources": [
+                {"Id": path if i else item_id, "Path": path, "Protocol": "File"}
+                for i, path in enumerate(paths)
+            ],
+            **more,
+        }
+
+    items = [
+        item("one", 1, "E01", "E01-E03"),
+        item("three", 3, "E03"),
+        item("special", None, "Special"),
+        {"Id": "missing", "Type": "Episode", "IndexNumber": 2},
+        item("other show", 2, "Other E02", series="other"),
+        item("other season", 2, "S02E02", season=2),
+        # Not a duplicate, and what it says counts for the other server's sets
+        item("alone", 7, "E07-E08", IndexNumberEnd=8),
+    ]
+    items += [item("two", 2, second)] if second else []
+    version = item("E01-E03", 1, "E01-E03", IndexNumberEnd=3)
+    monkeypatch.chdir(tmp_path)
+    adapter = _jellyfin_library(test_db, items, {"one": items[0], "E01-E03": version})
+
+    await adapter.find_duplicate_episodes("Library")
+
+    assert adapter.shared_files.pop("E07-E08") == [set(), set()]
+    assert list(adapter.shared_files) == ["E01-E03"]
+    found = adapter.shared_files["E01-E03"]
+    assert copies in found and {"E01"} in found and {"E03"} in found and len(found) == 3
+
+
+@pytest.mark.asyncio
+async def test_jellyfin_adapter_asks_only_for_the_other_versions_of_episodes(
+    test_db, tmp_path, monkeypatch
+):
+    """
+    Each one is a request more, and a movie has no episodes. Right after a deletion
+    Jellyfin still lists the file, and answers 404 for its item.
+    """
+    items = [
+        {
+            "Id": kind,
+            "Type": kind,
+            "MediaSources": [
+                {"Id": name, "Path": name, "Protocol": "File"}
+                for name in (kind, f"{kind} 720p", f"{kind} deleted")
+            ],
+        }
+        for kind in ("Episode", "Movie")
+    ]
+    monkeypatch.chdir(tmp_path)
+    adapter = _jellyfin_library(test_db, items, {"Episode 720p": items[0]})
+    Path("Episode deleted").unlink()
+
+    assert len(await adapter.find_duplicate_movies("Library")) == 1
+    assert len(await adapter.find_duplicate_episodes("Library")) == 1
+
+    adapter._api.get_item.assert_called_once_with("Episode 720p")
 
 
 # Shaped after a live Jellyfin 12.4.0 response
@@ -361,8 +501,97 @@ async def test_plex_adapter_builds_the_service_from_stored_credentials(test_db):
 
 
 @pytest.mark.asyncio
+async def test_plex_adapter_reaches_plex_at_its_url_without_plex_tv(test_db):
+    """
+    A server URL is where Plex is reached: plex.tv is asked for no sign-in, no
+    list of the account's servers and no relay, so a server it advertises at an
+    address Deduparr cannot reach is still found on the LAN.
+    """
+    test_db.add_all(
+        [
+            Config(key="plex_auth_token", value=encrypt_test_password("plex-token")),
+            Config(key="plex_server_name", value="Living Room"),
+            Config(key="plex_server_url", value="http://192.168.1.10:32400"),
+        ]
+    )
+    await test_db.commit()
+
+    with (
+        patch("app.services.media_server.plex_service.MyPlexAccount") as plex_tv,
+        patch("app.services.media_server.plex_service.PlexServer") as server,
+    ):
+        server.return_value.fetchItem.return_value = MagicMock(locations=[])
+        adapter = PlexAdapter(test_db)
+        assert await adapter.refresh_item("12") is True
+        assert await adapter.refresh_item("13") is True
+        server.assert_called_once_with(
+            baseurl="http://192.168.1.10:32400", token="plex-token", timeout=10
+        )
+
+        # Nor when nothing answers there, or it refuses the token
+        for error in (ConnectionError, Unauthorized):
+            server.side_effect = error
+            assert await PlexAdapter(test_db).refresh_item("12") is False
+    plex_tv.assert_not_called()
+
+
+@pytest.mark.asyncio
 async def test_plex_adapter_says_when_plex_is_not_configured(test_db):
     from app.services.media_server.base import MediaServerError
 
     with pytest.raises(MediaServerError, match="not configured"):
         await PlexAdapter(test_db)._plex()
+
+
+class _Blocking(MagicMock):
+    """A synchronous client: any call made of it on the event loop fails the test."""
+
+    def __call__(self, *args, **kwargs):
+        # A mock's __str__ and __iter__ are mocks too, and ask nothing of a server
+        if threading.current_thread() is threading.main_thread() and not str(
+            self._mock_name
+        ).startswith("__"):
+            pytest.fail("called on the event loop")
+        return super().__call__(*args, **kwargs)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "ask_plex",
+    [
+        lambda db: PlexAdapter(db).test_connection(),
+        lambda db: PlexAdapter(db).get_libraries(),
+        lambda db: PlexAdapter(db).find_duplicate_movies("Movies"),
+        lambda db: PlexAdapter(db).find_duplicate_episodes("Shows"),
+        lambda db: PlexAdapter(db).refresh_item("1"),
+        lambda db: PlexAdapter(db).refresh_path("/media/movies/Movie/Movie.mkv"),
+        lambda db: PlexAdapter(db).refresh_library("Movies"),
+        lambda db: PlexAuthService.initiate_auth(),
+        lambda db: PlexAuthService.check_auth("a-pin"),
+        lambda db: PlexAuthService.get_servers("token"),
+        lambda db: SetupService(db).test_plex_connection("token", "Plex"),
+        lambda db: SetupService(db).get_plex_libraries("token", "Plex"),
+    ],
+)
+async def test_a_slow_plex_never_holds_up_the_api(test_db, monkeypatch, ask_plex):
+    """Docker killed the container when /health did not answer during a deletion."""
+    module = "app.services.media_server.plex_service"
+    server = MagicMock(product="Plex Media Server")
+    server.name = "Plex"
+    account = _Blocking()
+    account.return_value.resources.return_value = [server]
+    monkeypatch.setattr(f"{module}.MyPlexAccount", account)
+    for method in ("get", "post"):
+        monkeypatch.setattr(
+            f"{module}.requests.{method}", _Blocking(return_value=MagicMock())
+        )
+    pin_cache.set("a-pin", {"client_id": "client"})
+    test_db.add_all(
+        [
+            Config(key="plex_auth_token", value="token"),
+            Config(key="plex_server_name", value="Plex"),
+        ]
+    )
+    await test_db.commit()
+
+    await ask_plex(test_db)

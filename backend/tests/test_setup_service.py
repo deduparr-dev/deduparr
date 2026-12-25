@@ -2,6 +2,7 @@
 Tests for setup service
 """
 
+import threading
 from functools import partial
 
 import pytest
@@ -10,7 +11,7 @@ from sqlalchemy import select
 
 from app.services.media_server import MediaServerType
 from app.services.setup_service import SetupService
-from app.models.config import Config
+from app.models import Config, DuplicateSet
 from tests.conftest import encrypt_test_password
 
 
@@ -136,6 +137,45 @@ async def test_test_plex_connection_success(test_db):
             assert result["server_name"] == "test_server"
             assert result["version"] == "1.32.5"
             assert result["platform"] == "Linux"
+
+
+@pytest.mark.asyncio
+async def test_test_plex_connection_sends_the_token_only_to_the_saved_url(test_db):
+    """
+    With no login, anyone could otherwise have the account's Plex token sent to
+    a server of their own by testing its address.
+    """
+    test_db.add_all(
+        [
+            Config(key="plex_auth_token", value=encrypt_test_password("plex-token")),
+            Config(key="plex_server_url", value="http://192.168.1.10:32400"),
+        ]
+    )
+    await test_db.commit()
+    setup_service = SetupService(test_db)
+
+    called_in = []
+    with patch("app.services.media_server.plex_service.PlexServer") as server:
+        server.side_effect = lambda **_: (
+            called_in.append(threading.current_thread()) or server.return_value
+        )
+        for token in ("", "typed-token"):
+            elsewhere = await setup_service.test_plex_connection(
+                token, "", "http://elsewhere:32400"
+            )
+            server.assert_not_called()
+            assert elsewhere["success"] is False
+            assert "Save the server URL" in elsewhere["error"]
+        saved = await setup_service.test_plex_connection(
+            "", "", "http://192.168.1.10:32400"
+        )
+
+    assert saved["success"] is True
+    server.assert_called_once_with(
+        baseurl="http://192.168.1.10:32400", token="plex-token", timeout=10
+    )
+    # A server that does not answer must not hold up the API
+    assert called_in != [threading.main_thread()]
 
 
 @pytest.mark.asyncio
@@ -269,6 +309,47 @@ async def test_save_configuration_new_keys(test_db):
     config = result.scalar_one_or_none()
     assert config is not None
     assert config.value == "my_server"  # Not encrypted
+
+
+LOGINS = {
+    "jellyfin_url": {"jellyfin_api_key"},
+    "radarr_url": {"radarr_api_key"},
+    "sonarr_url": {"sonarr_api_key"},
+    "qbittorrent_url": {"qbittorrent_username", "qbittorrent_password"},
+    "smtp_host": {"smtp_user", "smtp_password"},
+}
+
+
+@pytest.mark.parametrize("address", LOGINS)
+@pytest.mark.asyncio
+async def test_an_emptied_address_disconnects_its_service(
+    test_db, create_duplicate_set, address
+):
+    """It was skipped, so Settings said "saved" and the service stayed in use"""
+    login = LOGINS[address]
+    connected = {"plex_auth_token", *LOGINS}.union(*LOGINS.values())
+    setup_service = SetupService(test_db)
+    await setup_service.save_configuration(dict.fromkeys(connected, "old"))
+    await create_duplicate_set(item_id="a", media_server="jellyfin")
+
+    await setup_service.save_configuration({address: "", **dict.fromkeys(login, "new")})
+
+    keys = (await test_db.execute(select(Config.key))).scalars().all()
+    assert set(keys) == connected - {address, *login}
+    # Jellyfin cannot report on its pending sets once it is gone
+    servers = (await test_db.execute(select(DuplicateSet.media_server))).scalars().all()
+    assert servers == ([] if address == "jellyfin_url" else ["jellyfin"])
+
+
+@pytest.mark.asyncio
+async def test_an_emptied_setting_goes_but_a_blank_secret_is_kept(test_db):
+    setup_service = SetupService(test_db)
+    await setup_service.save_configuration({"smtp_user": "me", "smtp_password": "x"})
+
+    await setup_service.save_configuration({"smtp_user": "", "smtp_password": ""})
+
+    keys = (await test_db.execute(select(Config.key))).scalars().all()
+    assert keys == ["smtp_password"]
 
 
 @pytest.mark.asyncio

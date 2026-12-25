@@ -11,7 +11,7 @@ which only an admin key can look up.
 
 import asyncio
 import logging
-from typing import Dict, List, Optional
+from typing import Dict, Hashable, List, Optional, Set
 
 from jellyfin_apiclient_python import JellyfinClient
 from jellyfin_apiclient_python.connection_manager import CONNECTION_STATE
@@ -24,6 +24,7 @@ from app.services.media_server.base import (
     LibraryInfo,
     MediaServerError,
     MediaServerType,
+    add_shared_files,
 )
 from app.services.media_server.file_probe import (
     SERVER_SAMPLE_PATTERNS,
@@ -50,6 +51,7 @@ class JellyfinAdapter(BaseExternalService):
         super().__init__(db)
         self._api = None
         self._libraries: Optional[List[dict]] = None
+        self.shared_files: Dict[str, List[Set[str]]] = {}
 
     async def test_connection(self) -> ConnectionInfo:
         try:
@@ -250,6 +252,7 @@ class JellyfinAdapter(BaseExternalService):
         parent_id = str(folder.get("ItemId") or "")
 
         groups: List[DuplicateGroup] = []
+        episodes: Dict[str, Set[Hashable]] = {}
         start_index = 0
         while True:
             page = await self._page(parent_id, item_type, start_index, PAGE_SIZE)
@@ -259,6 +262,8 @@ class JellyfinAdapter(BaseExternalService):
 
             for item in items:
                 files = self._collect_files(item)
+                if item_type == "Episode":
+                    episodes.update(await self._episodes_of(item, files))
                 if len(files) > 1:
                     groups.append(
                         DuplicateGroup(
@@ -272,11 +277,41 @@ class JellyfinAdapter(BaseExternalService):
             if start_index >= int(page.get("TotalRecordCount") or 0):
                 break
 
+        add_shared_files(self.shared_files, episodes)
         logger.info(
             f"Jellyfin library '{library_name}': {len(groups)} "
             f"{item_type.lower()}(s) with duplicates"
         )
         return groups
+
+    async def _episodes_of(
+        self, item: dict, files: List[MediaMetadata]
+    ) -> Dict[str, Set[Hashable]]:
+        """
+        The episodes in each file of an item.
+
+        Jellyfin lists a file with two episodes as a version of the first one
+        only. The version's own item says which one it ends with. A file that is
+        gone is left out: Jellyfin can still list it when its item is gone too.
+        """
+        api = await self._connect()
+        ids = {
+            source.get("Path"): source.get("Id")
+            for source in item.get("MediaSources") or []
+        }
+        episodes: Dict[str, Set[Hashable]] = {}
+        for path in (file.file_path for file in files if file.inode is not None):
+            version = item
+            if ids[path] != item.get("Id"):
+                version = await asyncio.to_thread(api.get_item, ids[path])
+            first = version.get("IndexNumber")
+            if first is not None:
+                last = version.get("IndexNumberEnd") or first
+                episodes[path] = {
+                    (version.get("SeriesId"), version.get("ParentIndexNumber"), number)
+                    for number in range(first, last + 1)
+                }
+        return episodes
 
     @staticmethod
     def _title(item: Dict[str, object]) -> str:

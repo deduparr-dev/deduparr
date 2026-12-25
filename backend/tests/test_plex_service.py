@@ -2,8 +2,11 @@
 Tests for Plex service with OAuth authentication
 """
 
+from contextlib import suppress
+
 import pytest
-from unittest.mock import Mock, patch
+import requests
+from unittest.mock import MagicMock, Mock, patch
 from plexapi.exceptions import NotFound, Unauthorized
 
 from app.services.media_server.plex_service import PlexService, PlexAuthService
@@ -307,8 +310,6 @@ def test_test_connection_success(
     result = service.test_connection()
 
     assert result["success"] is True
-    assert result["username"] == "testuser"
-    assert result["email"] == "test@example.com"
     assert result["server_name"] == "Test Plex Server"
     assert result["version"] == "1.32.5"
 
@@ -350,6 +351,38 @@ def test_refresh_item_scans_the_folders_of_the_item():
         call.kwargs["path"] for call in item.section().update.call_args_list
     )
     assert scanned == ["/media/movies/Title", "/media/release"]
+
+
+@pytest.mark.parametrize(
+    "ask, request_made",
+    [
+        (lambda plex: plex.refresh_item("1"), "fetchItem"),
+        (lambda plex: plex.refresh_path("/media/a/a.mkv"), "library.sections"),
+        (lambda plex: plex.refresh_library("A"), "library.section.return_value.update"),
+        (lambda plex: plex.get_library("A"), "library.section"),
+        (lambda plex: plex.get_libraries(), "library.sections"),
+    ],
+)
+@pytest.mark.parametrize(
+    "error, connections", [(requests.ConnectionError, 2), (NotFound, 1)]
+)
+def test_plex_is_connected_to_again_only_when_the_connection_was_lost(
+    ask, request_made, error, connections
+):
+    """
+    A deletion run keeps its connection. Plex can have another address that
+    works, and an item it no longer has says nothing about this one.
+    """
+    service = PlexService(encrypted_token="token", server_name="Plex")
+    service._account = MagicMock()
+    connect = service._account.resource.return_value.connect
+    connect.return_value = MagicMock(**{f"{request_made}.side_effect": error})
+
+    for _ in range(2):
+        with suppress(error, ValueError):
+            ask(service)
+
+    assert connect.call_count == connections
 
 
 def test_get_libraries_gives_the_key_as_text():

@@ -2,8 +2,10 @@
 Pytest configuration and shared fixtures
 """
 
+import asyncio
 import os
 import secrets
+import tempfile
 import time
 
 import pytest
@@ -18,8 +20,9 @@ from app.main import app
 from app.api.deps import get_db
 from app.services.shared.security import get_or_create_key_file, get_token_manager
 
-# Set a fixed encryption key for tests to ensure consistency
-os.environ["ENCRYPTION_KEY_FILE"] = "/tmp/deduparr_test_key"
+# A key file of this run's own, as some tests replace it
+_key_folder = tempfile.TemporaryDirectory()
+os.environ["ENCRYPTION_KEY_FILE"] = os.path.join(_key_folder.name, "key")
 
 # Let pytest-asyncio handle the event loop
 pytest_plugins = ("pytest_asyncio",)
@@ -78,6 +81,20 @@ async def client(test_db):
         transport=ASGITransport(app=app), base_url="http://test"
     ) as ac:
         yield ac
+
+
+class WatchedLock(asyncio.Lock):
+    """A lock that says when somebody has to wait for it. Once waited for, a lock
+    stays bound to its event loop, and each test has its own."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.waited_for = asyncio.Event()
+
+    async def acquire(self) -> bool:
+        if self.locked():
+            self.waited_for.set()
+        return await super().acquire()
 
 
 @pytest.fixture

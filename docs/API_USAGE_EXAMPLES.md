@@ -214,7 +214,7 @@ curl -X POST "http://localhost:8655/api/scan/duplicates/1/delete" \
 }
 ```
 
-One deletion runs at a time. A set's deletion or Delete All requested while another runs, from any tab, is answered `409` with `{"detail": "A deletion is already running"}` and deletes nothing. The scheduled deletion waits for it instead.
+One deletion runs at a time. A set's deletion or Delete All requested while another runs, from any tab, is answered `409` with `{"detail": "A deletion is already running"}` and deletes nothing. While a scan runs, the answer is `409` with `{"detail": "A scan is already running"}`. A change of what to keep is refused in the same way, and so are a Plex logout and disconnecting Jellyfin. The scheduled deletion waits instead, and a scan waits for a deletion.
 
 ## How File Selection Works
 
@@ -250,11 +250,25 @@ Files are then ranked the way Radarr/Sonarr rank upgrades:
 3. **Custom format score** - As calculated by the quality profile
 4. **Deduparr score** - Only breaks ties
 
-Radarr is used for movies and Sonarr for episodes; Radarr is called on `/api/v3`, Sonarr on `/api/v5` with a fallback to `/api/v3`. Tracked files are read from `moviefile` or `episodefile`. Files the *arr does not track yet are read from their names with `parse`, against the item's own quality profile. When the kept file is untracked, the deletion pipeline's existing rescan makes the *arr import it.
+Radarr is used for movies and Sonarr for episodes; both are called on `/api/v3`. Tracked files are read from `moviefile` or `episodefile`. Files the *arr does not track yet are read from their names with `parse`, against the item's own quality profile. When the kept file is untracked, the deletion pipeline's existing rescan makes the *arr import it.
 
-If any file in a duplicate set cannot be evaluated (no matching movie/series, *arr not configured or unreachable, or a quality the *arr cannot parse), the **whole set** uses Deduparr's score and the reason is logged. The two scales are never mixed within one set. Files ranked by the *arr show their quality and custom format score in the duplicate set (`file_metadata.arr_quality` and `file_metadata.arr_custom_format_score`).
+If any file in a duplicate set cannot be evaluated (no matching movie/series, *arr not configured or unreachable, a quality the *arr cannot parse, or a file name that gives another resolution than the file has, as the *arr guesses one for a name without), the **whole set** uses Deduparr's score and the reason is logged. The two scales are never mixed within one set. Files ranked by the *arr show their quality and custom format score in the duplicate set (`file_metadata.arr_quality` and `file_metadata.arr_custom_format_score`).
 
 The setting applies when a duplicate set is created, or re-ranked because its files changed. Existing pending sets and keep choices made by hand are left as they are.
+
+A title Radarr/Sonarr does not track has no quality profile, so it uses Deduparr's score. To rank those titles as well, choose one of the *arr's profiles for them below the same setting, or use the API:
+
+```bash
+# The names of Radarr's profiles
+curl http://localhost:8655/api/config/arr-quality-profile/radarr/profiles
+
+# Rank movies Radarr does not track by one of them (an empty value switches it off)
+curl -X PUT http://localhost:8655/api/config/radarr_reference_quality_profile \
+  -H "Content-Type: application/json" \
+  -d '{"value": "HD-1080p"}'
+```
+
+For series, use `sonarr` in place of `radarr`. Every file of such a title is read from its name with `parse`.
 
 > **Paths:** Deduparr matches files by the path the media server reports, so Radarr/Sonarr have to see your media under the same paths, or have [path mappings](../DEPLOYMENT.md#when-the-media-server-and-radarrsonarr-see-different-paths), as for deletion.
 
@@ -301,7 +315,7 @@ The deletion endpoint returns errors in the response:
   "files_deleted": 1,
   "space_reclaimed": 2147483648,
   "errors": [
-    "Failed to delete /movies/SomeFile.mkv: qBittorrent not configured; File not found for deletion (checked its path and /media): /movies/SomeFile.mkv"
+    "Failed to delete /movies/SomeFile.mkv: File not found for deletion: /movies/SomeFile.mkv"
   ]
 }
 ```

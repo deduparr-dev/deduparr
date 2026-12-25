@@ -6,7 +6,7 @@ interface InputProps extends React.ComponentProps<"input"> {
   ref?: React.Ref<HTMLInputElement>;
 }
 
-const Input = ({ className, type, ref, ...props }: InputProps) => {
+const Input = ({ className, type, ref, onChange, ...props }: InputProps) => {
   return (
     <input
       type={type}
@@ -15,6 +15,15 @@ const Input = ({ className, type, ref, ...props }: InputProps) => {
         className
       )}
       ref={ref}
+      // The browser hides the spaces around an address, but hands them to React
+      onChange={
+        type === "url"
+          ? (e) => {
+              e.target.value = e.target.value.trim();
+              onChange?.(e);
+            }
+          : onChange
+      }
       {...props}
     />
   );

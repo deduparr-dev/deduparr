@@ -2,24 +2,18 @@
 Base HTTP client for Radarr/Sonarr API interactions.
 Direct httpx implementation to replace PyArr dependency.
 
-API Version Strategy:
-- RadarrClient: Uses v3 API (backward compatible with v4+)
-- SonarrClient: Uses v5 API (current standard, v3 is deprecated)
-
-Both clients inherit from ArrClient base class and share common HTTP logic.
+Both clients inherit from ArrClient base class and share common HTTP logic. They
+use API v3, which Radarr and Sonarr all have. Sonarr 5 adds a v5 beside it.
 The TypedDicts below describe the parts of each resource Deduparr reads; the
 *arr sends more, and a resource sent back on update keeps all of it.
 """
 
-import logging
 import os
 from typing import List, Mapping, Optional, TypedDict, Union, cast, overload
 
 import httpx
 
 from app.services.arr.path_mapping import PathMapper
-
-logger = logging.getLogger(__name__)
 
 JsonObject = dict[str, object]
 QueryParams = Mapping[str, Union[str, int, bool]]
@@ -28,6 +22,7 @@ QueryParams = Mapping[str, Union[str, int, bool]]
 class QualityRef(TypedDict, total=False):
     id: int
     name: str
+    resolution: int
 
 
 class Revision(TypedDict, total=False):
@@ -84,6 +79,7 @@ class FormatItem(TypedDict, total=False):
 
 
 class QualityProfile(TypedDict, total=False):
+    name: str
     items: List[ProfileItem]
     formatItems: List[FormatItem]
 
@@ -144,7 +140,7 @@ def _as_list(result: object, endpoint: str) -> List[JsonObject]:
 
 class ArrClient:
     """
-    Base HTTP client for Radarr/Sonarr APIs (v3/v5).
+    Base HTTP client for the Radarr and Sonarr API v3.
 
     Implements the minimal API endpoints needed for Deduparr:
     - Movie/Series listing and retrieval
@@ -152,8 +148,6 @@ class ArrClient:
     - Manual import candidates
     - Command execution (rescans)
     - System status
-
-    Subclasses specify their API version (RadarrClient uses v3, SonarrClient uses v5).
     """
 
     def __init__(
@@ -179,7 +173,6 @@ class ArrClient:
         self.base_url = base_url.rstrip("/")
         self.api_key = api_key
         self.path_mapper = path_mapper
-        self.api_version = "v3"
         # store optional client configuration for use when creating httpx AsyncClient
         self.timeout = timeout
         self.verify_ssl = verify_ssl
@@ -199,7 +192,7 @@ class ArrClient:
                 timeout_val = httpx.Timeout(30.0)
 
             self._client = httpx.AsyncClient(
-                base_url=f"{self.base_url}/api/{self.api_version}",
+                base_url=f"{self.base_url}/api/v3",
                 headers={
                     "X-Api-Key": self.api_key,
                     "Content-Type": "application/json",
@@ -335,12 +328,21 @@ class ArrClient:
             QualityProfile, _as_object(await self._request("GET", endpoint), endpoint)
         )
 
+    async def get_quality_profiles(self) -> List[QualityProfile]:
+        """Every quality profile"""
+        endpoint = "/qualityprofile"
+        return cast(
+            List[QualityProfile],
+            _as_list(await self._request("GET", endpoint), endpoint),
+        )
+
     async def _parse_file(self, file_path: str, parsed_info: str) -> ArrFile:
         """
         What the *arr reads from the name of a file it has not imported.
 
         Not /manualimport, which answers "Unknown" for such a file when it is
-        given the item's ID, and no quality from Sonarr when it is not.
+        given the item's ID, and no quality from Sonarr when it is not. Without
+        /parse's custom format score, which is 0 when the name matches no item.
         """
         endpoint = "/parse"
         answer = _as_object(
@@ -355,7 +357,6 @@ class ArrClient:
             {
                 "path": file_path,
                 "quality": info.get("quality"),
-                "customFormatScore": answer.get("customFormatScore"),
                 "customFormats": answer.get("customFormats"),
             },
         )
@@ -365,25 +366,7 @@ class RadarrClient(ArrClient):
     """
     Radarr-specific API client for movie management.
     Implements movie-specific endpoints on top of the base client.
-    Uses API v3 (backward compatible, also works with v4+).
     """
-
-    def __init__(
-        self,
-        base_url: str,
-        api_key: str,
-        timeout: int = 30,
-        verify_ssl: bool = True,
-        path_mapper: Optional[PathMapper] = None,
-    ):
-        super().__init__(
-            base_url=base_url,
-            api_key=api_key,
-            timeout=timeout,
-            verify_ssl=verify_ssl,
-            path_mapper=path_mapper,
-        )
-        self.api_version = "v3"
 
     @overload
     async def get_movie(self, movie_id: None = None) -> List[MediaItem]: ...
@@ -453,57 +436,7 @@ class SonarrClient(ArrClient):
     """
     Sonarr-specific API client for TV series management.
     Implements series-specific endpoints on top of the base client.
-
-    Auto-detects API version: tries v5 first (current standard), falls back to v3 if not available.
     """
-
-    def __init__(
-        self,
-        base_url: str,
-        api_key: str,
-        timeout: int = 30,
-        verify_ssl: bool = True,
-        path_mapper: Optional[PathMapper] = None,
-    ):
-        super().__init__(
-            base_url=base_url,
-            api_key=api_key,
-            timeout=timeout,
-            verify_ssl=verify_ssl,
-            path_mapper=path_mapper,
-        )
-        # Start with v5, will auto-detect and fall back to v3 if needed
-        self.api_version = "v5"
-        self._version_detected = False
-
-    async def _request(
-        self,
-        method: str,
-        endpoint: str,
-        params: Optional[QueryParams] = None,
-        json_data: Optional[Mapping[str, object]] = None,
-    ) -> object:
-        """
-        Make HTTP request with automatic API version detection.
-
-        Tries v5 first, falls back to v3 if v5 returns 404.
-        """
-        try:
-            return await super()._request(method, endpoint, params, json_data)
-        except ArrNotFoundError:
-            # If we get 404 and haven't detected version yet, try v3
-            if not self._version_detected and self.api_version == "v5":
-                logger.info("Sonarr v5 API not found, falling back to v3")
-                self.api_version = "v3"
-                self._version_detected = True
-                # Close existing client to force recreation with new API version
-                if self._client:
-                    await self._client.aclose()
-                    self._client = None
-                # Retry with v3
-                return await super()._request(method, endpoint, params, json_data)
-            # If already using v3 or version already detected, re-raise
-            raise
 
     @overload
     async def get_series(self, series_id: None = None) -> List[MediaItem]: ...

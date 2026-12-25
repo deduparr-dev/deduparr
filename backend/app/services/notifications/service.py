@@ -3,6 +3,7 @@ Email notification service for Deduparr.
 Handles SMTP configuration, email sending, and templating.
 """
 
+import html
 import smtplib
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
@@ -195,7 +196,7 @@ class EmailService:
                 )
                 import re
 
-                plain_content = re.sub("<[^<]+?>", "", plain_content)
+                plain_content = html.unescape(re.sub("<[^<]+?>", "", plain_content))
 
             part1 = MIMEText(plain_content, "plain")
             part2 = MIMEText(html_content, "html")
@@ -204,7 +205,7 @@ class EmailService:
             msg.attach(part2)
 
             # Send email
-            with smtplib.SMTP(self.smtp_host, self.smtp_port) as server:
+            with smtplib.SMTP(self.smtp_host, self.smtp_port, timeout=30) as server:
                 server.starttls()
                 server.login(self.smtp_user, self.smtp_password)
                 server.send_message(msg)
@@ -243,7 +244,11 @@ class EmailService:
             Server: {host}:{port}<br>
             Username: {user}
         </p>
-        """.format(host=self.smtp_host, port=self.smtp_port, user=self.smtp_user)
+        """.format(
+            host=html.escape(self.smtp_host),
+            port=self.smtp_port,
+            user=html.escape(self.smtp_user),
+        )
 
         html_content = self._get_email_template(
             title="Test Email - SMTP Configuration Success",
@@ -255,91 +260,3 @@ class EmailService:
             subject="Deduparr - Test Email",
             html_content=html_content,
         )
-
-    def send_scan_complete_notification(
-        self,
-        to_email: str,
-        duplicates_found: int,
-        files_deleted: int,
-        space_freed: str,
-        dashboard_url: Optional[str] = None,
-    ) -> bool:
-        """
-        Send scan completion notification.
-
-        Args:
-            to_email: Recipient email address
-            duplicates_found: Number of duplicate sets found
-            files_deleted: Number of files deleted
-            space_freed: Human-readable space freed (e.g., "15.2 GB")
-            dashboard_url: Optional URL to dashboard
-
-        Returns:
-            True if email sent successfully
-        """
-        content = f"""
-        <p>Your duplicate scan has completed successfully.</p>
-        <p style="margin-top: 20px;">
-            <strong>Scan Results:</strong><br>
-            Duplicate sets found: <strong>{duplicates_found}</strong><br>
-            Files deleted: <strong>{files_deleted}</strong><br>
-            Space freed: <strong>{space_freed}</strong>
-        </p>
-        """
-
-        html_content = self._get_email_template(
-            title="Scan Complete",
-            content=content,
-            action_url=dashboard_url,
-            action_text="View Dashboard" if dashboard_url else None,
-        )
-
-        success, _ = self.send_email(
-            to_email=to_email,
-            subject="Deduparr - Scan Complete",
-            html_content=html_content,
-        )
-        return success
-
-    def send_error_notification(
-        self, to_email: str, error_message: str, error_details: Optional[str] = None
-    ) -> bool:
-        """
-        Send error notification.
-
-        Args:
-            to_email: Recipient email address
-            error_message: Brief error message
-            error_details: Optional detailed error information
-
-        Returns:
-            True if email sent successfully
-        """
-        details_section = ""
-        if error_details:
-            details_section = f"""
-            <p style="margin-top: 20px; padding: 15px; background-color: #2d2d2d; 
-                      border-radius: 6px; font-family: monospace; font-size: 13px;">
-                {error_details}
-            </p>
-            """
-
-        content = f"""
-        <p style="color: #ff6b6b;">An error occurred during operation:</p>
-        <p><strong>{error_message}</strong></p>
-        {details_section}
-        <p style="margin-top: 20px; color: #999999;">
-            Check the Deduparr logs for more information.
-        </p>
-        """
-
-        html_content = self._get_email_template(
-            title="Error Notification", content=content
-        )
-
-        success, _ = self.send_email(
-            to_email=to_email,
-            subject="Deduparr - Error Notification",
-            html_content=html_content,
-        )
-        return success

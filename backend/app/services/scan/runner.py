@@ -7,6 +7,7 @@ scan API route and the scheduler share one implementation.
 
 import asyncio
 import logging
+import os
 from dataclasses import dataclass, field
 from typing import Dict, List, Set, Tuple
 
@@ -17,15 +18,18 @@ from sqlalchemy.orm import selectinload
 from app.models import DuplicateSet, ScoringRule
 from app.models.duplicate import DuplicateStatus, MediaType
 from app.services.arr.quality import ArrQualityRanker
+from app.services.deletion.pipeline import deletion_lock, keep_lock
 from app.services.media_server import (
     DuplicateGroup,
     MediaServerType,
     get_media_servers,
     selected_libraries,
 )
+from app.services.media_server.file_probe import probe_file
 from app.services.scan.helpers import (
     cleanup_stale_set,
     create_duplicate_set,
+    has_changed,
     validate_duplicate_files,
     verify_and_update_existing_set,
 )
@@ -34,10 +38,10 @@ from app.services.scan.scoring_engine import ScoringEngine
 
 logger = logging.getLogger(__name__)
 
-# Sets are only committed once a scan has read every library and stored every
-# group, so a second scan started meanwhile cannot see them and creates its own
-# set for each item it reaches first, which later scans then fail on.
-_scan_lock = asyncio.Lock()
+# A scan stores its sets once it has read every library, so a second one started
+# meanwhile could not see them and would create its own set for each item, which
+# later scans then fail on.
+scan_lock = asyncio.Lock()
 
 
 ALREADY_RUNNING = "A scan is already running"
@@ -83,20 +87,43 @@ async def run_scan(db: AsyncSession) -> ScanTotals:
     answered at once, with the reason in ``skipped``, instead of starting a
     second pass over the same items.
     """
-    if _scan_lock.locked():
+    if scan_lock.locked():
         logger.warning("A scan is already running - not starting another")
         return ScanTotals(skipped=[ALREADY_RUNNING])
 
-    async with _scan_lock:
-        return await _scan_every_server(db)
+    async with scan_lock, deletion_lock:
+        # A change of the sets that is under way is stored before they are read
+        async with keep_lock:
+            pass
+
+        # SQLite has one writer at a time, and the servers and the *arr can take
+        # minutes to answer: nothing is written before all of them have
+        with db.no_autoflush:
+            totals, shared = await _scan_every_server(db)
+        await _keep_files_other_episodes_need(db, shared)
+
+        # Committed here so every caller persists what it found; leaving it to
+        # them meant an API scan could report sets it never saved.
+        await db.commit()
+        return totals
 
 
-async def _scan_every_server(db: AsyncSession) -> ScanTotals:
-    """Scan every configured media server; ``run_scan`` makes sure only one does."""
+async def _scan_every_server(
+    db: AsyncSession,
+) -> Tuple[ScanTotals, Dict[str, List[Set[str]]]]:
+    """
+    Scan every configured media server; ``run_scan`` makes sure only one does.
+
+    Returns:
+        What it did, and the other files of each episode in a file with several
+    """
     scoring_engine = ScoringEngine()
     custom_rules = await get_custom_scoring_rules(db)
     totals = ScanTotals()
     servers = await get_media_servers(db)
+    # The files with several episodes, with the other files of each of them. By
+    # resolved path, as a link and the file it leads to go together
+    shared: Dict[str, List[Set[str]]] = {}
 
     for server_type in set(MediaServerType) - {server.type for server in servers}:
         totals.sets_removed += await drop_pending_sets(db, server_type)
@@ -156,6 +183,9 @@ async def _scan_every_server(db: AsyncSession) -> ScanTotals:
             totals.libraries_scanned.append(library["title"])
             totals.duplicates_found += sum(len(group.files) for group in groups)
 
+        for path, copies in server.shared_files.items():
+            shared.setdefault(os.path.realpath(path), []).extend(copies)
+
         for media_type, groups in found.items():
             if media_type not in unread:
                 totals.sets_removed += await _cleanup_stale_duplicate_sets(
@@ -168,10 +198,56 @@ async def _scan_every_server(db: AsyncSession) -> ScanTotals:
             totals.sets_updated += updated
             totals.sets_removed += removed
 
-    # Committed here so every caller persists what it found; leaving it to them
-    # meant an API scan could report sets it never saved.
-    await db.commit()
-    return totals
+    return totals, shared
+
+
+async def _keep_files_other_episodes_need(
+    db: AsyncSession, shared: Dict[str, List[Set[str]]]
+) -> None:
+    """
+    Give a file with several episodes one decision in every pending set.
+
+    Each episode has a set of its own, on each server, but the file goes for all
+    of them at once. It is kept when one of the sets keeps it, or when one of its
+    episodes has no other copy on disk that stays.
+    """
+    if not shared:
+        return
+
+    result = await db.execute(
+        select(DuplicateSet)
+        .options(selectinload(DuplicateSet.files))
+        .where(DuplicateSet.status == DuplicateStatus.PENDING)
+    )
+    files = [
+        (pending, file, os.path.realpath(file.file_path))
+        for pending in result.scalars()
+        for file in pending.files
+    ]
+    kept = {path for _, file, path in files if file.keep and path in shared}
+    unwanted = {path for _, file, path in files if not file.keep} - kept
+
+    # The best first: it can be the copy that lets the next one go
+    files.sort(key=lambda row: (row[1].score, row[1].file_size), reverse=True)
+    for pending, file, path in files:
+        if file.keep or path not in shared:
+            continue
+        if path in kept or not all(
+            any(
+                os.path.isfile(copy)
+                and probe_file(copy).size
+                and os.path.realpath(copy) not in unwanted
+                for copy in copies
+            )
+            for copies in shared[path]
+        ):
+            logger.info(
+                f"'{pending.title}': keep {file.file_path} for another episode in it"
+            )
+            kept.add(path)
+            unwanted.discard(path)
+            file.keep = True
+            pending.space_to_reclaim -= file.file_size
 
 
 async def drop_pending_sets(db: AsyncSession, server_type: MediaServerType) -> int:
@@ -223,7 +299,6 @@ async def _cleanup_stale_duplicate_sets(
             cleaned += 1
 
     if cleaned:
-        await db.flush()
         logger.info(
             f"Cleaned up {cleaned} stale PENDING duplicate set(s) for "
             f"{media_type.value} on {media_server}"
@@ -251,7 +326,8 @@ async def _process_duplicate_groups(
     sets_updated = 0
     sets_removed = 0
 
-    for group in groups:
+    # Two libraries over the same folder list the same item
+    for group in {group.item_id: group for group in groups}.values():
         existing = await db.execute(
             select(DuplicateSet)
             .options(selectinload(DuplicateSet.files))
@@ -290,6 +366,7 @@ async def _process_duplicate_groups(
             continue
 
         if existing_set:
+            changed = has_changed(existing_set, group.files)
             set_valid, files_removed = await verify_and_update_existing_set(
                 db,
                 existing_set,
@@ -301,7 +378,7 @@ async def _process_duplicate_groups(
             )
             if not set_valid:
                 sets_removed += 1
-            elif files_removed:
+            elif changed:
                 sets_updated += 1
                 logger.info(
                     f"Updated duplicate set '{group.title}' "

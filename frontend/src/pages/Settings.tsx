@@ -3,6 +3,7 @@ import { Card } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { PagePlaceholder } from "@/components/DefaultPageLayout";
 import { PlexServerSelect } from "@/components/PlexServerSelect";
 import {
   AlertCircle,
@@ -21,12 +22,13 @@ import {
   configAPI,
   runConnectionTest,
   setupAPI,
+  type ArrName,
   type ConnectionTestResult,
   type PlexServer,
   type ServiceConfig,
   type ServiceTestResponse,
 } from "@/services/api";
-import { toast } from "@/components/ui/use-toast";
+import { toast } from "@/hooks/use-toast";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 
 const tabs = [
@@ -94,11 +96,65 @@ function TestResultBadge({ result, testing }: { result?: ConnectionTestResult; t
   );
 }
 
+/** Which of an *arr's quality profiles ranks the titles it does not track */
+function ReferenceProfileSelect({
+  arr,
+  value,
+  onChange,
+}: {
+  arr: ArrName;
+  value: string;
+  onChange: (value: string) => void;
+}) {
+  const {
+    data: profiles = [],
+    error,
+    isSuccess,
+  } = useQuery({
+    queryKey: ["config", "quality-profiles", arr],
+    queryFn: () => configAPI.getArrQualityProfiles(arr),
+    retry: false,
+  });
+  const id = `${arr}-reference-profile`;
+  const isUnlisted = value !== "" && !profiles.includes(value);
+  const problem =
+    isSuccess && isUnlisted
+      ? `There is no profile "${value}" any more, so Deduparr's score is used`
+      : error?.message;
+
+  return (
+    <div>
+      <Label htmlFor={id} className="block">
+        {arr === "radarr"
+          ? "Quality profile for movies Radarr does not track"
+          : "Quality profile for series Sonarr does not track"}
+      </Label>
+      <select
+        id={id}
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+        className="mt-2 max-w-xs w-full h-10 px-3 rounded-md border border-border bg-card text-foreground focus-visible:outline-none focus-visible:border-muted-foreground"
+      >
+        <option value="">None, use Deduparr&apos;s score</option>
+        {(isUnlisted ? [value, ...profiles] : profiles).map((name) => (
+          <option key={name} value={name}>
+            {name}
+          </option>
+        ))}
+      </select>
+      {problem && <p className="text-sm text-destructive mt-2">{problem}</p>}
+    </div>
+  );
+}
+
 function GeneralSettings({
   deepScanEnabled,
   setDeepScanEnabled,
   preferArrQualityProfile,
   setPreferArrQualityProfile,
+  referenceProfiles,
+  setReferenceProfiles,
+  profileArrs,
   arrFollowKeptCopy,
   setArrFollowKeptCopy,
   emailNotificationsEnabled,
@@ -131,6 +187,10 @@ function GeneralSettings({
   setDeepScanEnabled: (value: boolean) => void;
   preferArrQualityProfile: boolean;
   setPreferArrQualityProfile: (value: boolean) => void;
+  referenceProfiles: Record<ArrName, string>;
+  setReferenceProfiles: (value: Record<ArrName, string>) => void;
+  /** The *arrs that are saved, so their profiles can be listed */
+  profileArrs: ArrName[];
   arrFollowKeptCopy: boolean;
   setArrFollowKeptCopy: (value: boolean) => void;
   emailNotificationsEnabled: boolean;
@@ -229,6 +289,18 @@ function GeneralSettings({
                 scans.
               </p>
             </div>
+            {preferArrQualityProfile && (
+              <div className="space-y-4 mt-4">
+                {profileArrs.map((arr) => (
+                  <ReferenceProfileSelect
+                    key={arr}
+                    arr={arr}
+                    value={referenceProfiles[arr]}
+                    onChange={(name) => setReferenceProfiles({ ...referenceProfiles, [arr]: name })}
+                  />
+                ))}
+              </div>
+            )}
           </div>
         </div>
 
@@ -530,6 +602,8 @@ interface PlexSettingsProps {
   initialConfig: Awaited<ReturnType<typeof configAPI.getAll>>;
   selectedServer: string;
   setSelectedServer: (value: string) => void;
+  serverUrl: string;
+  setServerUrl: (value: string) => void;
   result?: ConnectionTestResult;
   recordTest: RecordTest;
 }
@@ -538,6 +612,8 @@ function PlexSettings({
   initialConfig,
   selectedServer,
   setSelectedServer,
+  serverUrl,
+  setServerUrl,
   result,
   recordTest,
 }: PlexSettingsProps) {
@@ -622,9 +698,25 @@ function PlexSettings({
             disabled={!serversData}
           />
 
-          {selectedServer && (
+          <div>
+            <Label htmlFor="plex-server-url">Server URL (optional)</Label>
+            <Input
+              id="plex-server-url"
+              type="url"
+              placeholder="http://192.168.1.10:32400"
+              value={serverUrl}
+              onChange={(e) => setServerUrl(e.target.value)}
+              className="mt-2"
+            />
+            <p className="text-sm text-muted-foreground mt-2">
+              Deduparr then reaches the server at this address, without asking plex.tv where it is.
+              Leave it empty to connect wherever plex.tv says the server is.
+            </p>
+          </div>
+
+          {(selectedServer || serverUrl) && (
             <Button
-              onClick={() => runTest(() => setupAPI.testPlex("", selectedServer))}
+              onClick={() => runTest(() => setupAPI.testPlex("", selectedServer, serverUrl))}
               disabled={isTesting}
             >
               Test Connection
@@ -801,28 +893,21 @@ export default function Settings() {
     staleTime: 5 * 60 * 1000,
   });
 
-  if (plexPending || schedulerPending) {
-    return (
-      <div className="flex items-center justify-center min-h-[400px]">
-        <Loader2 className="w-8 h-8 animate-spin text-primary" />
-      </div>
-    );
+  // A form without what is saved would overwrite it
+  if (!plexConfig || !schedulerConfig) {
+    return <PagePlaceholder isPending={plexPending || schedulerPending} />;
   }
 
   // Use a key to force remount when config changes (React 19 pattern)
   const configKey = JSON.stringify({ plexConfig, schedulerConfig });
   return (
-    <SettingsContent
-      key={configKey}
-      initialConfig={plexConfig || {}}
-      schedulerConfig={schedulerConfig}
-    />
+    <SettingsContent key={configKey} initialConfig={plexConfig} schedulerConfig={schedulerConfig} />
   );
 }
 
 interface SettingsContentProps {
   initialConfig: Awaited<ReturnType<typeof configAPI.getAll>>;
-  schedulerConfig: Awaited<ReturnType<typeof configAPI.getSchedulerConfig>> | undefined;
+  schedulerConfig: Awaited<ReturnType<typeof configAPI.getSchedulerConfig>>;
 }
 
 function SettingsContent({
@@ -846,6 +931,11 @@ function SettingsContent({
   const [preferArrQualityProfile, setPreferArrQualityProfile] = useState(
     initialConfig.prefer_arr_quality_profile === "true"
   );
+  const savedReferenceProfiles = {
+    radarr: initialConfig.radarr_reference_quality_profile || "",
+    sonarr: initialConfig.sonarr_reference_quality_profile || "",
+  };
+  const [referenceProfiles, setReferenceProfiles] = useState(savedReferenceProfiles);
   const [arrFollowKeptCopy, setArrFollowKeptCopy] = useState(
     initialConfig.arr_follow_kept_copy !== "false"
   );
@@ -860,6 +950,7 @@ function SettingsContent({
   const [smtpUser, setSmtpUser] = useState(initialConfig.smtp_user || "");
   const [smtpPassword, setSmtpPassword] = useState("");
   const [selectedServer, setSelectedServer] = useState(initialConfig.plex_server_name || "");
+  const [plexServerUrl, setPlexServerUrl] = useState(initialConfig.plex_server_url || "");
   const [radarrUrl, setRadarrUrl] = useState(initialConfig.radarr_url || "");
   const [radarrApiKey, setRadarrApiKey] = useState("");
   const [radarrPathMappings, setRadarrPathMappings] = useState(
@@ -876,17 +967,17 @@ function SettingsContent({
 
   // Scheduler settings - initialized from prop (component remounts when schedulerConfig changes)
   const [scheduledScansEnabled, setScheduledScansEnabled] = useState(
-    initialSchedulerConfig?.enable_scheduled_scans ?? false
+    initialSchedulerConfig.enable_scheduled_scans
   );
   const [scanMode, setScanMode] = useState<"daily" | "interval">(
-    initialSchedulerConfig?.scan_schedule_mode ?? "daily"
+    initialSchedulerConfig.scan_schedule_mode
   );
-  const [scanTime, setScanTime] = useState(initialSchedulerConfig?.scheduled_scan_time ?? "02:00");
+  const [scanTime, setScanTime] = useState(initialSchedulerConfig.scheduled_scan_time);
   const [scanIntervalHours, setScanIntervalHours] = useState(
-    initialSchedulerConfig?.scan_interval_hours ?? 24
+    initialSchedulerConfig.scan_interval_hours
   );
   const [scheduledDeletionEnabled, setScheduledDeletionEnabled] = useState(
-    initialSchedulerConfig?.enable_scheduled_deletion ?? false
+    initialSchedulerConfig.enable_scheduled_deletion
   );
 
   function handleSaveConfiguration() {
@@ -897,16 +988,14 @@ function SettingsContent({
         await configAPI.updateArrQualityProfileSetting(preferArrQualityProfile);
         await configAPI.updateArrFollowKeptCopySetting(arrFollowKeptCopy);
 
-        // Build config object, only including non-empty values
         // Library selections are made on the Scan page, and the Plex token
         // in the setup wizard, so they are left out
         const config: Record<string, string> = {
           plex_server_name: selectedServer,
+          plex_server_url: plexServerUrl,
+          jellyfin_url: jellyfinUrl,
         };
 
-        if (jellyfinUrl) {
-          config.jellyfin_url = jellyfinUrl;
-        }
         // A blank secret means "leave the saved one alone", not "clear it"
         if (jellyfinApiKey) {
           config.jellyfin_api_key = jellyfinApiKey;
@@ -917,7 +1006,7 @@ function SettingsContent({
           config.email_notifications_enabled = "true";
           config.notification_email = notificationEmail;
           config.smtp_host = smtpHost;
-          config.smtp_port = smtpPort;
+          config.smtp_port = smtpPort || "587";
           config.smtp_user = smtpUser;
           if (smtpPassword) config.smtp_password = smtpPassword;
         } else {
@@ -939,11 +1028,25 @@ function SettingsContent({
           if (qbitPassword) config.qbittorrent_password = qbitPassword;
         }
 
+        // An emptied address disconnects its service
+        if (!smtpHost) config.smtp_host = "";
+        if (!radarrUrl) config.radarr_url = "";
+        if (!sonarrUrl) config.sonarr_url = "";
+        if (!qbitUrl) config.qbittorrent_url = "";
+
+        // An empty value removes the stored one. What was empty before is left out:
+        // it may have been set since the form was opened
+        for (const [key, value] of Object.entries(config)) {
+          if (!value && !initialConfig[key as keyof typeof initialConfig]) delete config[key];
+        }
+
         await setupAPI.saveConfig(config);
 
-        // Path mappings are saved on their own so that clearing them works
+        // These are saved on their own so that clearing them works
         await configAPI.setValue("radarr_path_mappings", radarrPathMappings);
         await configAPI.setValue("sonarr_path_mappings", sonarrPathMappings);
+        await configAPI.setValue("radarr_reference_quality_profile", referenceProfiles.radarr);
+        await configAPI.setValue("sonarr_reference_quality_profile", referenceProfiles.sonarr);
 
         // Invalidate caches to refetch fresh data from backend
         queryClient.invalidateQueries({ queryKey: ["config"] });
@@ -982,6 +1085,7 @@ function SettingsContent({
     // Reset all state to initial values
     setDeepScanEnabled(initialConfig.enable_deep_scan === "true");
     setPreferArrQualityProfile(initialConfig.prefer_arr_quality_profile === "true");
+    setReferenceProfiles(savedReferenceProfiles);
     setArrFollowKeptCopy(initialConfig.arr_follow_kept_copy !== "false");
     setJellyfinUrl(initialConfig.jellyfin_url || "");
     setJellyfinApiKey("");
@@ -992,6 +1096,7 @@ function SettingsContent({
     setSmtpUser(initialConfig.smtp_user || "");
     setSmtpPassword("");
     setSelectedServer(initialConfig.plex_server_name || "");
+    setPlexServerUrl(initialConfig.plex_server_url || "");
     setRadarrUrl(initialConfig.radarr_url || "");
     setRadarrApiKey("");
     setSonarrUrl(initialConfig.sonarr_url || "");
@@ -1003,13 +1108,11 @@ function SettingsContent({
     setQbitPassword("");
 
     // Reset scheduler settings
-    if (initialSchedulerConfig) {
-      setScheduledScansEnabled(initialSchedulerConfig.enable_scheduled_scans);
-      setScanMode(initialSchedulerConfig.scan_schedule_mode);
-      setScanTime(initialSchedulerConfig.scheduled_scan_time);
-      setScanIntervalHours(initialSchedulerConfig.scan_interval_hours);
-      setScheduledDeletionEnabled(initialSchedulerConfig.enable_scheduled_deletion);
-    }
+    setScheduledScansEnabled(initialSchedulerConfig.enable_scheduled_scans);
+    setScanMode(initialSchedulerConfig.scan_schedule_mode);
+    setScanTime(initialSchedulerConfig.scheduled_scan_time);
+    setScanIntervalHours(initialSchedulerConfig.scan_interval_hours);
+    setScheduledDeletionEnabled(initialSchedulerConfig.enable_scheduled_deletion);
     toast({
       title: "Changes discarded",
       description: <div>Your unsaved changes have been discarded.</div>,
@@ -1017,7 +1120,7 @@ function SettingsContent({
   }
 
   return (
-    <div className="space-y-6 md:space-y-8 animate-fade-in">
+    <div className="space-y-6 md:space-y-8">
       {/* Header */}
       <div>
         <h1 className="text-2xl md:text-3xl font-bold text-foreground">Settings</h1>
@@ -1055,6 +1158,11 @@ function SettingsContent({
               setDeepScanEnabled={setDeepScanEnabled}
               preferArrQualityProfile={preferArrQualityProfile}
               setPreferArrQualityProfile={setPreferArrQualityProfile}
+              referenceProfiles={referenceProfiles}
+              setReferenceProfiles={setReferenceProfiles}
+              profileArrs={(["radarr", "sonarr"] as const).filter(
+                (arr) => initialConfig[`${arr}_url`] && initialConfig[`${arr}_api_key`]
+              )}
               arrFollowKeptCopy={arrFollowKeptCopy}
               setArrFollowKeptCopy={setArrFollowKeptCopy}
               emailNotificationsEnabled={emailNotificationsEnabled}
@@ -1089,6 +1197,8 @@ function SettingsContent({
               initialConfig={initialConfig}
               selectedServer={selectedServer}
               setSelectedServer={setSelectedServer}
+              serverUrl={plexServerUrl}
+              setServerUrl={setPlexServerUrl}
               result={testResults.plex}
               recordTest={recordTest}
             />

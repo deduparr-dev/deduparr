@@ -4,11 +4,17 @@ Plex adapter.
 Owns everything plexapi-shaped: finding items the server stores more than once
 and turning their media parts into MediaMetadata. Connection handling,
 including the relay fallback, stays in PlexService.
+
+plexapi is synchronous, and reaching a server through plex.tv can take half a
+minute, so every call is dispatched to a worker thread and never blocks the
+event loop.
 """
 
+import asyncio
 import logging
-from typing import List, Optional, Sequence
+from typing import Dict, List, Optional, Sequence, Set
 
+from plexapi.library import LibrarySection
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -20,6 +26,7 @@ from app.services.media_server.base import (
     LibraryInfo,
     MediaServerError,
     MediaServerType,
+    add_shared_files,
 )
 from app.services.media_server.file_probe import (
     SERVER_SAMPLE_PATTERNS,
@@ -40,6 +47,7 @@ class PlexAdapter:
     def __init__(self, db: AsyncSession):
         self._db = db
         self._service: Optional[PlexService] = None
+        self.shared_files: Dict[str, List[Set[str]]] = {}
 
     async def _plex(self) -> PlexService:
         """
@@ -51,7 +59,9 @@ class PlexAdapter:
         if self._service is None:
             result = await self._db.execute(
                 select(Config).where(
-                    Config.key.in_(("plex_auth_token", "plex_server_name"))
+                    Config.key.in_(
+                        ("plex_auth_token", "plex_server_name", "plex_server_url")
+                    )
                 )
             )
             config = {row.key: row.value for row in result.scalars().all()}
@@ -67,11 +77,12 @@ class PlexAdapter:
                     if config.get("plex_server_name")
                     else None
                 ),
+                server_url=config.get("plex_server_url") or None,
             )
         return self._service
 
     async def test_connection(self) -> ConnectionInfo:
-        result = (await self._plex()).test_connection()
+        result = await asyncio.to_thread((await self._plex()).test_connection)
         if not result.get("success"):
             return {"success": False, "error": str(result.get("error", "unknown"))}
         return {
@@ -83,9 +94,19 @@ class PlexAdapter:
     async def get_libraries(
         self, library_type: Optional[str] = None
     ) -> List[LibraryInfo]:
-        return (await self._plex()).get_libraries(library_type)
+        return await asyncio.to_thread((await self._plex()).get_libraries, library_type)
 
     async def find_duplicate_movies(self, library_name: str) -> List[DuplicateGroup]:
+        return await asyncio.to_thread(
+            self._duplicate_movies, await self._library(library_name)
+        )
+
+    async def find_duplicate_episodes(self, library_name: str) -> List[DuplicateGroup]:
+        return await asyncio.to_thread(
+            self._duplicate_episodes, await self._library(library_name)
+        )
+
+    def _duplicate_movies(self, library: LibrarySection) -> List[DuplicateGroup]:
         """
         Movies stored as more than one file.
 
@@ -93,7 +114,6 @@ class PlexAdapter:
         and separate entries it flags as duplicates of each other. Both land in
         the same group, keyed on title and year.
         """
-        library = await self._library(library_name)
         grouped: dict[str, list] = {}
 
         for movie in library.all():
@@ -121,30 +141,32 @@ class PlexAdapter:
                 )
 
         logger.info(
-            f"Plex library '{library_name}': {len(groups)} movie(s) with duplicates"
+            f"Plex library '{library.title}': {len(groups)} movie(s) with duplicates"
         )
         return groups
 
-    async def find_duplicate_episodes(self, library_name: str) -> List[DuplicateGroup]:
+    def _duplicate_episodes(self, library: LibrarySection) -> List[DuplicateGroup]:
         """Episodes stored as more than one file."""
-        library = await self._library(library_name)
         groups = []
+        # Plex lists a file with two episodes under both of them
+        episodes: Dict[str, Set[int]] = {}
 
         for episode in library.search(libtype="episode"):
-            if len(self._playable_media(episode)) < 2:
-                continue
-
-            title = self._episode_title(episode)
-            files = self._collect_files([episode], title)
-            if files:
-                groups.append(
-                    DuplicateGroup(
-                        item_id=str(episode.ratingKey), title=title, files=files
+            if len(self._playable_media(episode)) > 1:
+                title = self._episode_title(episode)
+                files = self._collect_files([episode], title)
+                if files:
+                    groups.append(
+                        DuplicateGroup(
+                            item_id=str(episode.ratingKey), title=title, files=files
+                        )
                     )
-                )
+            for media in self._playable_media(episode):
+                episodes.setdefault(media.parts[0].file, set()).add(episode.ratingKey)
 
+        add_shared_files(self.shared_files, episodes)
         logger.info(
-            f"Plex library '{library_name}': {len(groups)} episode(s) with duplicates"
+            f"Plex library '{library.title}': {len(groups)} episode(s) with duplicates"
         )
         return groups
 
@@ -152,17 +174,21 @@ class PlexAdapter:
         return list(getattr(await self._library(library_name), "locations", []))
 
     async def refresh_item(self, item_id: str) -> bool:
-        return (await self._plex()).refresh_item(item_id)
+        return await asyncio.to_thread((await self._plex()).refresh_item, item_id)
 
     async def refresh_path(self, path: str) -> bool:
-        return (await self._plex()).refresh_path(path)
+        return await asyncio.to_thread((await self._plex()).refresh_path, path)
 
     async def refresh_library(self, library_name: str) -> bool:
-        return (await self._plex()).refresh_library(library_name)
+        return await asyncio.to_thread(
+            (await self._plex()).refresh_library, library_name
+        )
 
-    async def _library(self, library_name: str):
+    async def _library(self, library_name: str) -> LibrarySection:
         try:
-            return (await self._plex()).get_library(library_name)
+            return await asyncio.to_thread(
+                (await self._plex()).get_library, library_name
+            )
         except ValueError as e:
             raise MediaServerError(str(e))
 

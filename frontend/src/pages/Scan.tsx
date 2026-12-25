@@ -15,7 +15,7 @@ import {
   RotateCcw,
   FlaskConical,
 } from "lucide-react";
-import { cn } from "@/lib/utils";
+import { cn, formatBytes } from "@/lib/utils";
 import { useInfiniteQuery, useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import {
   MEDIA_SERVER_NAMES,
@@ -30,7 +30,8 @@ import {
   type LibrarySelection,
   type MediaLibrary,
 } from "@/services/api";
-import { toast } from "@/components/ui/use-toast";
+import { toast } from "@/hooks/use-toast";
+import { PagePlaceholder } from "@/components/DefaultPageLayout";
 
 const SHOWN_ERRORS = 3;
 const SETS_PER_PAGE = 100;
@@ -59,6 +60,14 @@ function showDeletionResult(result: DeleteResponse | DeleteAllResponse) {
   });
 }
 
+function showDeletionError(error: Error) {
+  toast({
+    title: "Deletion Failed",
+    description: <div>{error.message}</div>,
+    variant: "destructive",
+  });
+}
+
 function namesIn(value?: string): string[] {
   return (value ?? "")
     .split(",")
@@ -72,14 +81,6 @@ function storedSelection(config?: AppConfig): LibrarySelection {
     plex: namesIn(config?.plex_libraries),
     jellyfin: namesIn(config?.jellyfin_libraries),
   };
-}
-
-function formatBytes(bytes: number): string {
-  if (bytes === 0) return "0 Bytes";
-  const k = 1024;
-  const sizes = ["Bytes", "KB", "MB", "GB", "TB"];
-  const i = Math.floor(Math.log(bytes) / Math.log(k));
-  return Math.round((bytes / Math.pow(k, i)) * 100) / 100 + " " + sizes[i];
 }
 
 function DeleteConfirmPanel({
@@ -363,7 +364,7 @@ function DuplicateSetCard({
 export default function Scan() {
   // The stored selection until the user changes it here
   const [pickedLibraries, setPickedLibraries] = useState<LibrarySelection | null>(null);
-  const { data: config } = useQuery({
+  const { data: config, isPending: configPending } = useQuery({
     queryKey: ["config"],
     queryFn: () => configAPI.getAll(),
   });
@@ -401,7 +402,7 @@ export default function Scan() {
   });
 
   // Fetch scan status with caching
-  const { data: scanStatus } = useQuery({
+  const { data: scanStatus, isPending: statusPending } = useQuery({
     queryKey: ["scanStatus"],
     queryFn: () => scanAPI.getScanStatus(),
     staleTime: 30 * 1000, // Cache for 30 seconds (updates more frequently)
@@ -411,6 +412,7 @@ export default function Scan() {
   // Fetch duplicates a page at a time, each page starting where the last ended
   const {
     data: duplicatePages,
+    isPending: duplicatesPending,
     hasNextPage,
     fetchNextPage,
     isFetchingNextPage,
@@ -485,13 +487,7 @@ export default function Scan() {
       showDeletionResult(data);
       if (!data.dry_run) refreshDuplicateQueries();
     },
-    onError: (error: Error) => {
-      toast({
-        title: "Deletion Failed",
-        description: <div>{error.message}</div>,
-        variant: "destructive",
-      });
-    },
+    onError: showDeletionError,
   });
 
   // Delete every pending set in one pass
@@ -502,13 +498,7 @@ export default function Scan() {
       setShowDeleteAllConfirm(false);
       if (!data.dry_run) refreshDuplicateQueries();
     },
-    onError: (error: Error) => {
-      toast({
-        title: "Deletion Failed",
-        description: <div>{error.message}</div>,
-        variant: "destructive",
-      });
-    },
+    onError: showDeletionError,
   });
 
   // Toggle file keep flag mutation
@@ -582,11 +572,6 @@ export default function Scan() {
   // One deletion at a time: a set's own and Delete All each block the other
   const isDeletingAny = deleteMutation.isPending || deleteAllMutation.isPending;
 
-  // Delete All covers every pending set, not only the pages loaded
-  const setsToDelete = scanStatus?.sets_to_delete ?? 0;
-  const pendingFilesToDelete = scanStatus?.pending_files_to_delete ?? 0;
-  const pendingSpace = scanStatus?.total_space_reclaimable ?? 0;
-
   // Dev-only: Direct disk scan mutation
   const devScanMutation = useMutation({
     mutationFn: () => scanAPI.devDiskScan(),
@@ -610,8 +595,18 @@ export default function Scan() {
 
   const isDev = import.meta.env.DEV;
 
+  // Without the stored selection, a scan would store an empty one
+  if (!config || !scanStatus || !duplicatePages) {
+    return <PagePlaceholder isPending={configPending || statusPending || duplicatesPending} />;
+  }
+
+  // Delete All covers every pending set, not only the pages loaded
+  const setsToDelete = scanStatus.sets_to_delete;
+  const pendingFilesToDelete = scanStatus.pending_files_to_delete;
+  const pendingSpace = scanStatus.total_space_reclaimable;
+
   return (
-    <div className="space-y-6 md:space-y-8 animate-fade-in">
+    <div className="space-y-6 md:space-y-8">
       {/* Header */}
       <div>
         <h1 className="text-2xl md:text-3xl font-bold text-foreground">Scan for Duplicates</h1>
@@ -621,7 +616,7 @@ export default function Scan() {
       </div>
 
       {/* Status Summary */}
-      <Card className="p-4 md:p-6 bg-gradient-to-br from-primary/5 to-secondary/5 border-primary/20">
+      <Card className="p-4 md:p-6 bg-gradient-to-br from-primary/5 to-secondary/5">
         <h3 className="font-semibold text-base md:text-lg mb-4">Current Status</h3>
         <div className="grid gap-4 md:gap-6 grid-cols-1 sm:grid-cols-3">
           <div>
@@ -630,7 +625,7 @@ export default function Scan() {
               className="text-2xl md:text-3xl font-bold text-foreground"
               data-testid="duplicate-items"
             >
-              {scanStatus?.pending_sets ?? 0}
+              {scanStatus.pending_sets}
             </div>
           </div>
           <div>
@@ -642,7 +637,7 @@ export default function Scan() {
           <div>
             <div className="text-xs md:text-sm text-muted-foreground mb-1">Space Reclaimable</div>
             <div className="text-2xl md:text-3xl font-bold text-primary">
-              {formatBytes(scanStatus?.total_space_reclaimable ?? 0)}
+              {formatBytes(pendingSpace)}
             </div>
           </div>
         </div>

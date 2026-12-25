@@ -29,6 +29,11 @@ jobs:
         with:
           client-id: ${{ secrets.MERGE_APP_ID }}
           private-key: ${{ secrets.MERGE_APP_KEY }}
+      # The run's actor is whoever triggered it, which need not be the author
+      - name: Check that Dependabot opened the pull request
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+        run: test "$(gh pr view "$PR" --repo "$REPO" --json author --jq .author.login)" = app/dependabot
       # The App bypasses the required checks, and the security audit may still be running
       - name: Wait for the required checks
         env:

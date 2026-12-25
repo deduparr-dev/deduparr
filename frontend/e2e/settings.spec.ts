@@ -316,7 +316,8 @@ test.describe("settings disconnecting", () => {
 
     await page.locator("#smtp-port").fill("");
     await page.getByRole("button", { name: "Radarr", exact: true }).click();
-    await page.locator("#url").fill("http://radarr.test");
+    // As pasted, with spaces that the field does not show
+    await page.locator("#url").fill(" http://radarr.test ");
     await page.locator("#api-key").fill("typed");
     await page.getByRole("button", { name: "Save Configuration" }).click();
 

@@ -1,4 +1,4 @@
-import { test, expect } from "@playwright/test";
+import { test, expect, type APIRequestContext } from "@playwright/test";
 import {
   deleteConfig,
   getConfig,
@@ -8,6 +8,7 @@ import {
   markJellyfinUnconfigured,
   markServicesConfigured,
   markServicesUnconfigured,
+  markUnconfigured,
   setConfig,
 } from "./helpers";
 
@@ -180,5 +181,87 @@ test.describe("settings connection tests", () => {
 
     await expect(page.getByText("Connection failed")).toBeVisible();
     await expect(page.getByText("API key invalid or unauthorized")).toBeVisible();
+  });
+});
+
+/** What each tab's address is stored with */
+const CONNECTIONS = {
+  Jellyfin: ["jellyfin_url", "jellyfin_api_key"],
+  Radarr: ["radarr_url", "radarr_api_key"],
+  Sonarr: ["sonarr_url", "sonarr_api_key"],
+  qBittorrent: ["qbittorrent_url", "qbittorrent_username", "qbittorrent_password"],
+  General: ["smtp_host", "smtp_user", "smtp_password"],
+};
+
+test.describe("settings disconnecting", () => {
+  async function disconnectAll(request: APIRequestContext) {
+    await markUnconfigured(request);
+    const keys = ["email_notifications_enabled", "smtp_port", ...Object.values(CONNECTIONS).flat()];
+    for (const key of keys) await deleteConfig(request, key);
+  }
+
+  test.beforeEach(async ({ request }) => {
+    await disconnectAll(request);
+    await setConfig(request, "email_notifications_enabled", "true");
+  });
+
+  test.afterEach(async ({ request }) => {
+    await disconnectAll(request);
+  });
+
+  for (const tabs of [
+    ["Jellyfin", "Radarr"],
+    ["Sonarr", "qBittorrent", "General"],
+  ]) {
+    test(`emptying the address of ${tabs.join(", ")} disconnects nothing else`, async ({
+      page,
+      request,
+    }) => {
+      const gone: string[] = [];
+      const kept = ["plex_auth_token", "plex_server_name"];
+      for (const [tab, keys] of Object.entries(CONNECTIONS)) {
+        (tabs.includes(tab) ? gone : kept).push(...keys);
+      }
+      for (const key of gone) await setConfig(request, key, "saved");
+      await gotoApp(page, "/settings");
+      // Connected since the form was opened, which still shows them as empty
+      for (const key of kept) await setConfig(request, key, "saved");
+
+      for (const tab of tabs) {
+        await page.getByRole("button", { name: tab, exact: true }).click();
+        await page.locator(tab === "General" ? "#smtp-host" : "#url").fill("");
+        if (tab === "General") await page.locator("#enable-email-notifications").uncheck();
+      }
+      await page.getByRole("button", { name: "Save Configuration" }).click();
+
+      const stored = async () => Object.keys(await getConfig(request));
+      await expect
+        .poll(async () => (await stored()).filter((key) => gone.includes(key)))
+        .toEqual([]);
+      expect(await stored()).toEqual(expect.arrayContaining(kept));
+    });
+  }
+
+  test("connecting a service, and emptying the SMTP port, disconnects nothing", async ({
+    page,
+    request,
+  }) => {
+    for (const key of CONNECTIONS.General) await setConfig(request, key, "saved");
+    await setConfig(request, "smtp_port", "25");
+    await gotoApp(page, "/settings");
+
+    await page.locator("#smtp-port").fill("");
+    await page.getByRole("button", { name: "Radarr", exact: true }).click();
+    await page.locator("#url").fill("http://radarr.test");
+    await page.locator("#api-key").fill("typed");
+    await page.getByRole("button", { name: "Save Configuration" }).click();
+
+    // The form shows 587 for a port that is not set
+    await expect.poll(async () => (await getConfig(request)).smtp_port).toBe("587");
+    const stored = await getConfig(request);
+    expect(stored).toMatchObject({ radarr_url: "http://radarr.test", smtp_host: "saved" });
+    expect(Object.keys(stored)).toEqual(
+      expect.arrayContaining([...CONNECTIONS.Radarr, ...CONNECTIONS.General])
+    );
   });
 });

@@ -34,6 +34,8 @@ from app.services.arr.sonarr_service import SonarrService
 logger = logging.getLogger(__name__)
 
 PREFER_ARR_QUALITY_PROFILE_KEY = "prefer_arr_quality_profile"
+# The width or height from which Radarr and Sonarr import a file as each resolution
+IMPORT_RESOLUTIONS = ((2160, 3200, 2100), (1080, 1800, 1000), (720, 1200, 700))
 
 RankedFile = Tuple[MediaMetadata, int, bool]
 
@@ -52,6 +54,8 @@ class ArrQuality:
     quality_rank: int
     revision: Tuple[int, int]
     custom_format_score: int
+    # Only of a file not imported yet, whose quality /parse read from its name
+    parsed_resolution: Optional[int] = None
 
     @property
     def sort_key(self) -> Tuple[int, Tuple[int, int], int]:
@@ -108,6 +112,16 @@ def build_arr_quality(
         quality_rank=get_quality_rank(profile, quality_id),
         revision=(revision.get("version", 1), revision.get("real", 0)),
         custom_format_score=score,
+        # Every file the *arr holds has an id
+        parsed_resolution=None if "id" in resource else quality.get("resolution"),
+    )
+
+
+def _get_resolution(width: int, height: int) -> int:
+    """2160, 1080, 720 or, for anything smaller, 0"""
+    return next(
+        (r for r, w, h in IMPORT_RESOLUTIONS if width >= w or height >= h),
+        0,
     )
 
 
@@ -123,7 +137,24 @@ def rank_by_arr_quality(
 
     Returns:
         List of tuples (metadata, score, keep) with only the best file kept
+
+    Raises:
+        ArrQualityUnavailable: If a name gives another resolution than the file has.
+            /parse guesses one for a name without: 720p for "Film (2020).mkv"
     """
+    for metadata, _, _ in ranked_files:
+        parsed = arr_qualities[metadata.file_path].parsed_resolution
+        width, height = metadata.width or 0, metadata.height or 0
+        if (
+            parsed
+            and (width or height)
+            and _get_resolution(0, parsed) != _get_resolution(width, height)
+        ):
+            raise ArrQualityUnavailable(
+                f"{metadata.file_path} reads as {parsed}p by its name "
+                f"and is {width}x{height}"
+            )
+
     ordered = sorted(
         ranked_files,
         key=lambda x: (

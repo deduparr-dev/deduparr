@@ -1,3 +1,4 @@
+import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { ReactNode } from "react";
 
@@ -26,7 +27,26 @@ interface PageContainerProps {
 }
 
 export function PageContainer({ children }: PageContainerProps) {
-  return <div className="space-y-6 md:space-y-8 animate-fade-in">{children}</div>;
+  return <div className="space-y-6 md:space-y-8">{children}</div>;
+}
+
+interface PagePlaceholderProps {
+  isPending: boolean;
+}
+
+/** In place of a page without its data: still loading, or it could not be loaded */
+export function PagePlaceholder({ isPending }: PagePlaceholderProps) {
+  return (
+    <div
+      data-testid="page-placeholder"
+      className="flex flex-col items-center justify-center gap-4 h-96"
+    >
+      <p className="text-muted-foreground">
+        {isPending ? "Loading..." : "This page could not be loaded."}
+      </p>
+      {!isPending && <Button onClick={() => window.location.reload()}>Try Again</Button>}
+    </div>
+  );
 }
 
 interface StatsGridProps {
@@ -55,7 +75,7 @@ interface StatCardProps {
 
 export function StatCard({ title, value, subtitle, icon: Icon, trend, highlight }: StatCardProps) {
   return (
-    <Card className="p-4 md:p-6 hover:shadow-lg transition-shadow">
+    <Card data-testid={`stat-${title}`} className="p-4 md:p-6 hover:shadow-lg transition-shadow">
       <div className="flex items-start justify-between">
         <div className="flex-1">
           <p className="text-xs md:text-sm font-medium text-muted-foreground">{title}</p>
@@ -67,7 +87,7 @@ export function StatCard({ title, value, subtitle, icon: Icon, trend, highlight 
           {subtitle && <p className="text-xs md:text-sm text-muted-foreground mt-1">{subtitle}</p>}
           {trend && <p className="text-xs text-primary mt-2">{trend}</p>}
         </div>
-        <div className="w-10 h-10 md:w-12 md:h-12 rounded-lg bg-primary/10 flex items-center justify-center flex-shrink-0">
+        <div className="w-10 h-10 md:w-12 md:h-12 rounded-lg flex items-center justify-center flex-shrink-0">
           <Icon className="w-5 h-5 md:w-6 md:h-6 text-primary" />
         </div>
       </div>

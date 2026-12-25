@@ -3,7 +3,9 @@ Email helper utilities for retrieving and configuring email service from databas
 Shared across email_notifications and scheduled_deletion services.
 """
 
+import asyncio
 import logging
+from html import escape
 from typing import Optional
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
@@ -29,7 +31,7 @@ async def get_email_service_from_config(
 
     Returns:
         Tuple of (EmailService instance, to_email, error_message)
-        - If email not configured: (None, None, None)
+        - If email not configured or switched off: (None, None, None)
         - If configuration invalid: (None, None, error_message)
         - If successful: (EmailService, to_email, None)
     """
@@ -39,6 +41,7 @@ async def get_email_service_from_config(
             select(Config).where(
                 Config.key.in_(
                     [
+                        "email_notifications_enabled",
                         "smtp_host",
                         "smtp_port",
                         "smtp_user",
@@ -50,6 +53,9 @@ async def get_email_service_from_config(
             )
         )
         config_items = {item.key: item.value for item in result.scalars().all()}
+
+        if config_items.get("email_notifications_enabled") == "false":
+            return (None, None, None)
 
         # Check if email is configured
         required_keys = ["smtp_host", "smtp_port", "smtp_user", "smtp_password"]
@@ -89,3 +95,26 @@ async def get_email_service_from_config(
         error_msg = f"Failed to initialize email service: {str(e)}"
         logger.error(error_msg, exc_info=True)
         return (None, None, error_msg)
+
+
+def detail_lines(texts: list[str]) -> str:
+    """Errors, notes and the like as lines of a mail, with any character in them"""
+    return "".join(
+        f"<p style='margin: 5px 0; font-size: 14px;'>• {escape(text)}</p>"
+        for text in texts
+    )
+
+
+async def send_notification(
+    db: AsyncSession, *, subject: str, title: str, content: str
+) -> None:
+    """Mail the content, if mails are set up and switched on"""
+    email_service, to_email, _ = await get_email_service_from_config(db)
+    if not email_service or not to_email:
+        return
+    await asyncio.to_thread(
+        email_service.send_email,
+        to_email=to_email,
+        subject=subject,
+        html_content=email_service.build_email_template(title=title, content=content),
+    )

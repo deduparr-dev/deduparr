@@ -3,6 +3,10 @@ Tests for how secrets are stored
 """
 
 import base64
+import os
+import subprocess
+import sys
+from pathlib import Path
 
 import pytest
 from sqlalchemy import select
@@ -17,6 +21,30 @@ from app.services.shared.security import (
     secure_stored_secrets,
 )
 from tests.conftest import sign_the_old_way
+
+
+def test_it_does_not_start_with_a_key_it_cannot_keep(tmp_path):
+    """It made up a new key at every use, so no stored secret could be read"""
+    key_file = tmp_path / "data" / ".encryption_key"
+    key_file.parent.mkdir(mode=0o500)
+    if os.access(key_file.parent, os.W_OK):
+        pytest.skip("root may write everywhere")
+
+    start = "import asyncio, app.main as m; asyncio.run(m.lifespan(m.app).__aenter__())"
+    result = subprocess.run(
+        [sys.executable, "-c", start],
+        cwd=Path(__file__).parents[1],
+        env={
+            **os.environ,
+            "DATABASE_URL": f"sqlite:///{tmp_path}/deduparr.db",
+            "ENCRYPTION_KEY_FILE": str(key_file),
+        },
+        capture_output=True,
+        text=True,
+    )
+
+    assert result.returncode == 1
+    assert f"Permission denied: {str(key_file)!r}" in result.stderr
 
 
 def test_encryption_round_trip():

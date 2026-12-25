@@ -5,6 +5,7 @@ Finds duplicates through the configured media server, optionally widened by a
 filesystem scan for files the server has not catalogued.
 """
 
+import asyncio
 import logging
 from typing import Awaitable, Callable, Dict, List
 
@@ -12,12 +13,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models import Config
-from app.services.scan.disk_scan import (
-    DiskScanConfig,
-    DiskScanService,
-    DuplicateDetectionStrategy,
-    HardlinkHandling,
-)
+from app.services.scan.disk_scan import DiskScanService
 from app.services.media_server import DuplicateGroup, MediaServer
 
 logger = logging.getLogger(__name__)
@@ -35,14 +31,7 @@ class ScanOrchestrator:
     def __init__(self, media_server: MediaServer, db: AsyncSession):
         self.media_server = media_server
         self.db = db
-        self.disk_scan_service = DiskScanService(
-            config=DiskScanConfig(
-                strategy=DuplicateDetectionStrategy.NAME_AND_SIMILAR_SIZE,
-                size_threshold_percent=5.0,
-                hardlink_handling=HardlinkHandling.EXCLUDE,
-                enable_checksum=False,  # too slow to run by default
-            )
-        )
+        self.disk_scan_service = DiskScanService(size_threshold_percent=5.0)
 
     async def scan_movies(self, library_name: str) -> List[DuplicateGroup]:
         """Duplicate movies in a library."""
@@ -81,7 +70,9 @@ class ScanOrchestrator:
                 )
                 return groups
 
-            self._report_disk_only(find_on_disk(paths), groups)
+            # It looks at every file of the library, so not on the event loop
+            disk_results = await asyncio.to_thread(find_on_disk, paths)
+            self._report_disk_only(disk_results, groups)
         except Exception as e:
             logger.error(f"Deep scan failed: {e}", exc_info=True)
 

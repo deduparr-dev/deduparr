@@ -9,6 +9,8 @@ export interface DashboardStats {
   total_duplicates: number; // Number of unique items (movies/episodes) with duplicates
   total_duplicate_files: number; // Total number of duplicate files
   pending_duplicates: number;
+  pending_movies: number;
+  pending_episodes: number;
   approved_duplicates: number;
   processed_duplicates: number;
   space_to_reclaim: number;

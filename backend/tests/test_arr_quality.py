@@ -31,6 +31,7 @@ from app.services.arr.quality import (
 )
 from app.services.scan.helpers import (
     create_duplicate_set,
+    rank_files,
     verify_and_update_existing_set,
 )
 from app.services.scan.scoring_engine import MediaMetadata, ScoringEngine
@@ -427,6 +428,69 @@ async def test_parse_file_reads_the_quality_from_the_file_name(
     assert requests[0].url.params["title"] == "Film.1080p.BluRay.mkv"
     assert parsed["quality"] == quality
     assert parsed["customFormatScore"] == 500
+
+
+@pytest.mark.asyncio
+async def test_a_name_ranks_a_file_only_at_the_files_own_resolution(test_db):
+    """/parse guesses a resolution for a name without one; an import reads the file's"""
+    tracked = resource("/movies/Film (2020)/Film.WEBDL-1080p.mkv", 3, "WEBDL-1080p")
+    tracked["quality"]["quality"]["resolution"] = 1080
+    answers = {
+        "/api/v3/movie": [
+            {"id": 42, "path": "/movies/Film (2020)", "qualityProfileId": 4}
+        ],
+        "/api/v3/moviefile": [{"id": 5, **tracked}],
+        "/api/v3/qualityprofile/4": PROFILE,
+    }
+
+    for name, quality, resolution, width, height, by_profile in (
+        ("Film (2020).mkv", "WEBDL-720p", 720, 3840, 2160, False),
+        ("Film (2020).mkv", "WEBDL-720p", 720, 1920, None, False),
+        ("Film (2020).mkv", "WEBDL-720p", 720, None, 2160, False),
+        ("Film (2020).mkv", "WEBDL-720p", 720, 720, 480, False),
+        ("Film (2020) BluRay.mkv", "Bluray-720p", 720, 1920, 804, False),
+        ("Film (2020).mp4", "SDTV", 480, 1280, 536, False),
+        ("Film.2020.1080p.WEB-DL.mkv", "WEBDL-1080p", 1080, 3840, 2160, False),
+        ("Film.2020.1080p.BluRay.mkv", "Bluray-1080p", 1080, 1920, 804, True),
+        ("Film.2020.1080p.BluRay.mkv", "Bluray-1080p", 1080, 1440, 1080, True),
+        ("Film.2020.480p.WEB-DL.mkv", "WEBDL-480p", 480, 720, 576, True),
+        ("Film.2020.1080p.CAM.mkv", "CAM", 0, 1920, 1080, True),
+        ("Film.2020.1080p.BluRay.mkv", "Bluray-1080p", 1080, None, None, True),
+    ):
+        answers["/api/v3/parse"] = {
+            "parsedMovieInfo": {
+                "quality": {
+                    "quality": {"id": 7, "name": quality, "resolution": resolution}
+                }
+            }
+        }
+        client = RadarrClient(base_url="http://radarr", api_key="key")
+        client._client = httpx.AsyncClient(
+            base_url="http://radarr/api/v3",
+            transport=httpx.MockTransport(
+                lambda request: httpx.Response(200, json=answers[request.url.path])
+            ),
+        )
+        ranker = ArrQualityRanker(test_db)
+
+        with patch.object(ranker.radarr_service, "_get_client", return_value=client):
+            _, arr_qualities = await rank_files(
+                [
+                    # Radarr rated the tracked file itself, whatever its size
+                    MediaMetadata(tracked["path"], 1000, width=1280, height=720),
+                    MediaMetadata(
+                        f"/movies/Film (2020)/{name}", 1000, width=width, height=height
+                    ),
+                ],
+                MediaType.MOVIE,
+                "Film",
+                ScoringEngine(),
+                [],
+                logging.getLogger("test"),
+                ranker,
+            )
+
+        assert bool(arr_qualities) is by_profile, (name, width, height)
 
 
 @pytest.mark.asyncio

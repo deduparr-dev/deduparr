@@ -38,6 +38,7 @@ Usage Examples:
 
 import base64
 import logging
+import os
 import re
 import secrets
 from pathlib import Path
@@ -131,14 +132,13 @@ def get_or_create_key_file() -> str:
     Get encryption key from file, create if doesn't exist.
 
     The key file is stored at /app/data/.encryption_key (Docker volume mount).
-    For tests, uses a temp directory if /app/data is not writable.
 
     Returns:
         The encryption key as a string
-    """
-    import os
-    import tempfile
 
+    Raises:
+        OSError: If it cannot be written
+    """
     key_file_path = os.environ.get("ENCRYPTION_KEY_FILE", "/app/data/.encryption_key")
     key_file = Path(key_file_path)
 
@@ -148,22 +148,14 @@ def get_or_create_key_file() -> str:
     # Generate new key
     new_key = generate_secure_key()
 
-    try:
-        # Create directory if needed
-        key_file.parent.mkdir(parents=True, exist_ok=True)
+    # Create directory if needed
+    key_file.parent.mkdir(parents=True, exist_ok=True)
 
-        # Write key to file
-        key_file.write_text(new_key)
+    # Write key to file
+    key_file.write_text(new_key)
 
-        # Set restrictive permissions (owner read/write only)
-        key_file.chmod(0o600)
-    except PermissionError:
-        # For tests: use temp directory if /app/data is not writable
-        temp_dir = Path(tempfile.gettempdir()) / "deduparr_test"
-        temp_dir.mkdir(parents=True, exist_ok=True)
-        key_file = temp_dir / ".encryption_key"
-        key_file.write_text(new_key)
-        key_file.chmod(0o600)
+    # Set restrictive permissions (owner read/write only)
+    key_file.chmod(0o600)
 
     return new_key
 

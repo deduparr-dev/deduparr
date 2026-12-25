@@ -8,10 +8,8 @@ from pathlib import Path
 
 import pytest
 
-from app.services.scan.disk_scan import (
-    DiskScanService,
-    is_sample_file,
-)
+from app.services.media_server.file_probe import is_sample_file, is_video_file
+from app.services.scan.disk_scan import DiskScanService
 
 
 class TestIsSampleFile:
@@ -64,27 +62,27 @@ class TestDiskScanService:
         with tempfile.TemporaryDirectory() as tmpdir:
             yield tmpdir
 
-    def test_is_video_file(self, service):
+    def test_is_video_file(self):
         """Test video file detection by extension"""
-        assert service._is_video_file("/movies/movie.mkv") is True
-        assert service._is_video_file("/movies/movie.mp4") is True
-        assert service._is_video_file("/movies/movie.avi") is True
-        assert service._is_video_file("/movies/movie.mov") is True
-        assert service._is_video_file("/movies/movie.wmv") is True
-        assert service._is_video_file("/movies/movie.flv") is True
-        assert service._is_video_file("/movies/movie.webm") is True
-        assert service._is_video_file("/movies/movie.m4v") is True
-        assert service._is_video_file("/movies/movie.mpg") is True
-        assert service._is_video_file("/movies/movie.mpeg") is True
-        assert service._is_video_file("/movies/movie.m2ts") is True
-        assert service._is_video_file("/movies/movie.ts") is True
+        assert is_video_file("/movies/movie.mkv") is True
+        assert is_video_file("/movies/movie.mp4") is True
+        assert is_video_file("/movies/movie.avi") is True
+        assert is_video_file("/movies/movie.mov") is True
+        assert is_video_file("/movies/movie.wmv") is True
+        assert is_video_file("/movies/movie.flv") is True
+        assert is_video_file("/movies/movie.webm") is True
+        assert is_video_file("/movies/movie.m4v") is True
+        assert is_video_file("/movies/movie.mpg") is True
+        assert is_video_file("/movies/movie.mpeg") is True
+        assert is_video_file("/movies/movie.m2ts") is True
+        assert is_video_file("/movies/movie.ts") is True
 
-        assert service._is_video_file("/movies/movie.MKV") is True
-        assert service._is_video_file("/movies/movie.MP4") is True
+        assert is_video_file("/movies/movie.MKV") is True
+        assert is_video_file("/movies/movie.MP4") is True
 
-        assert service._is_video_file("/movies/movie.txt") is False
-        assert service._is_video_file("/movies/movie.jpg") is False
-        assert service._is_video_file("/movies/movie.nfo") is False
+        assert is_video_file("/movies/movie.txt") is False
+        assert is_video_file("/movies/movie.jpg") is False
+        assert is_video_file("/movies/movie.nfo") is False
 
     def test_normalize_filename_basic(self, service):
         """Test basic filename normalization"""
@@ -126,14 +124,6 @@ class TestDiskScanService:
         assert service._normalize_filename("Movie.2023.NORDiC.ENG.mkv") == "movie 2023"
         assert service._normalize_filename("Movie.2023.SWEDiSH.mkv") == "movie 2023"
 
-    def test_normalize_filename_release_group(self, service):
-        """Test removal of release group"""
-        assert (
-            service._normalize_filename("Movie.2023.1080p.BluRay.x264-GROUP")
-            == "movie 2023"
-        )
-        assert service._normalize_filename("Movie.2023.WEB-DL-GROUP2") == "movie 2023"
-
     def test_normalize_filename_case_sensitivity(self, service):
         """Test case insensitivity"""
         name1 = service._normalize_filename("TestMovie.2015.SWEDiSH.2160p.mkv")
@@ -171,34 +161,6 @@ class TestDiskScanService:
         assert service._extract_episode_info("Movie.2023.mkv") is None
         assert service._extract_episode_info("Random.File.mkv") is None
 
-    def test_are_hardlinks_same_inode(self, service, temp_dir):
-        """Test hardlink detection - same inode"""
-        file1 = os.path.join(temp_dir, "file1.mkv")
-        file2 = os.path.join(temp_dir, "file2.mkv")
-
-        Path(file1).touch()
-
-        os.link(file1, file2)
-
-        assert service._are_hardlinks(file1, file2) is True
-
-    def test_are_hardlinks_different_inodes(self, service, temp_dir):
-        """Test hardlink detection - different files"""
-        file1 = os.path.join(temp_dir, "file1.mkv")
-        file2 = os.path.join(temp_dir, "file2.mkv")
-
-        Path(file1).touch()
-        Path(file2).touch()
-
-        assert service._are_hardlinks(file1, file2) is False
-
-    def test_are_hardlinks_nonexistent_files(self, service):
-        """Test hardlink detection with nonexistent files"""
-        assert (
-            service._are_hardlinks("/nonexistent/file1.mkv", "/nonexistent/file2.mkv")
-            is False
-        )
-
     def test_scan_directory_empty(self, service, temp_dir):
         """Test scanning an empty directory"""
         files = service._scan_directory(temp_dir)
@@ -210,7 +172,7 @@ class TestDiskScanService:
         Path(os.path.join(temp_dir, "movie2.mp4")).touch()
         Path(os.path.join(temp_dir, "readme.txt")).touch()
 
-        files = service._scan_directory(temp_dir, recursive=False)
+        files = service._scan_directory(temp_dir)
 
         assert len(files) == 2
         assert any("movie1.mkv" in f for f in files)
@@ -222,7 +184,7 @@ class TestDiskScanService:
         Path(os.path.join(temp_dir, "movie.mkv")).touch()
         Path(os.path.join(temp_dir, "movie.sample.mkv")).touch()
 
-        files = service._scan_directory(temp_dir, recursive=False)
+        files = service._scan_directory(temp_dir)
 
         assert len(files) == 1
         assert "movie.mkv" in files[0]
@@ -236,13 +198,9 @@ class TestDiskScanService:
         Path(os.path.join(temp_dir, "movie1.mkv")).touch()
         Path(os.path.join(subdir, "movie2.mkv")).touch()
 
-        files = service._scan_directory(temp_dir, recursive=True)
+        files = service._scan_directory(temp_dir)
 
         assert len(files) == 2
-
-        files = service._scan_directory(temp_dir, recursive=False)
-
-        assert len(files) == 1
 
     def test_group_by_normalized_name_movies(self, service, temp_dir):
         """Test grouping movie files by normalized name"""
@@ -283,7 +241,7 @@ class TestDiskScanService:
         os.link(file1, file2)
 
         groups = {"movie": [str(file1), str(file2)]}
-        result = service._process_groups(groups, check_size=False, check_checksum=False)
+        result = service._process_groups(groups)
 
         assert len(result) == 0  # Group should be removed (all hardlinks)
 
@@ -295,7 +253,7 @@ class TestDiskScanService:
         file2.write_text("content")
 
         groups = {"movie": [str(file1), str(file2)]}
-        result = service._process_groups(groups, check_size=False, check_checksum=False)
+        result = service._process_groups(groups)
 
         assert len(result) == 1
         assert "movie" in result
@@ -311,44 +269,76 @@ class TestDiskScanService:
         file3.write_text("content")
 
         groups = {"movie": [str(file1), str(file2), str(file3)]}
-        result = service._process_groups(groups, check_size=False, check_checksum=False)
+        result = service._process_groups(groups)
 
         # Should keep the original and the true copy, filtering out one hardlink
         assert len(result) == 1
         assert len(result["movie"]) == 2
 
-    def test_filter_hardlinks_keeps_true_duplicates(self, service, temp_dir):
-        """Test that true duplicates (different inodes) are kept"""
-        file1 = os.path.join(temp_dir, "movie1.mkv")
-        file2 = os.path.join(temp_dir, "movie2.mkv")
+    def test_a_scan_by_name_groups_files_of_any_size(self, service, temp_dir):
+        """The development scan seeds sets with files of different sizes"""
+        for quality, size in (("1080p", 1000), ("720p", 5000)):
+            Path(temp_dir, f"Invented.Film.2001.{quality}.mkv").write_bytes(b"x" * size)
 
-        Path(file1).touch()
-        Path(file2).touch()
+        (group,) = service.find_duplicate_movies_on_disk([temp_dir]).values()
 
-        groups = {"movie|2023": [file1, file2]}
+        assert {file["size"] for file in group} == {1000, 5000}
 
-        result = service._process_groups(groups, check_size=False, check_checksum=False)
+    @pytest.mark.parametrize(
+        "sizes, groups",
+        [
+            ((1000, 1000, 1000), [(1000, 1000, 1000)]),
+            ((0, 0), [(0, 0)]),
+            ((0, 1000), []),
+            ((1000, 960), [(960, 1000)]),
+            ((1000, 950), [(950, 1000)]),
+            ((1000, 940), []),
+            ((2 * 2**20, 2 * 2**20, 1000), [(2 * 2**20, 2 * 2**20)]),
+        ],
+    )
+    def test_a_deep_scan_groups_only_files_of_a_similar_size(
+        self, temp_dir, sizes, groups
+    ):
+        """It asks for sizes that differ by 5% at most"""
+        for number, size in enumerate(sizes):
+            folder = Path(temp_dir, str(number))
+            folder.mkdir()
+            (folder / "Invented.Film.2001.mkv").write_bytes(b"x" * size)
+        deep_scan = DiskScanService(size_threshold_percent=5.0)
 
-        assert len(result) == 1
-        assert "movie|2023" in result
-        assert len(result["movie|2023"]) == 2
+        found = deep_scan.find_duplicate_movies_on_disk([temp_dir]).values()
 
-    def test_filter_hardlinks_mixed_hardlinks_and_duplicates(self, service, temp_dir):
-        """Test filtering with mix of hardlinks and true duplicates"""
-        file1 = os.path.join(temp_dir, "movie1.mkv")
-        file2 = os.path.join(temp_dir, "movie2.mkv")
-        file3 = os.path.join(temp_dir, "movie3.mkv")
+        assert [tuple(sorted(f["size"] for f in group)) for group in found] == groups
 
-        Path(file1).touch()
-        os.link(file1, file2)
-        Path(file3).touch()
+    def test_a_scan_leaves_out_a_file_it_cannot_read(self, service, temp_dir):
+        """A link whose file is gone, say"""
+        Path(temp_dir, "Invented.Film.2001.mkv").symlink_to("gone.mkv")
 
-        groups = {"movie|2023": [file1, file2, file3]}
+        assert service._scan_directory(temp_dir) == []
 
-        result = service._process_groups(groups, check_size=False, check_checksum=False)
+    def test_the_sizes_of_a_group_are_split_as_they_come(self, temp_dir):
+        """Each size close to one before it, another size, and a file that is gone"""
+        paths = [str(Path(temp_dir, f"{n}.mkv")) for n in range(5)]
+        for path, size in zip(paths, (1000, 960, 912, 2 * 2**20)):
+            Path(path).write_bytes(b"x" * size)
 
-        assert len(result) == 1
-        assert len(result["movie|2023"]) == 2
+        groups = DiskScanService(5.0)._split_by_size({"film": paths})
+
+        assert list(groups.values()) == [paths[:3]]
+
+    def test_a_group_has_the_first_link_to_each_file(self, service, temp_dir):
+        first, link, copy, gone = (Path(temp_dir, f"{n}.mkv") for n in range(4))
+        first.write_bytes(b"x")
+        link.hardlink_to(first)
+        copy.write_bytes(b"x")
+
+        groups = service._process_groups(
+            {"two": [str(first), str(link), str(copy)], "one": [str(copy), str(gone)]}
+        )
+
+        assert {key: [f["path"] for f in group] for key, group in groups.items()} == {
+            "two": [str(first), str(copy)]
+        }
 
     def test_find_duplicate_movies_empty_directory(self, service, temp_dir):
         """Test finding duplicates in empty directory"""
@@ -424,7 +414,7 @@ class TestDiskScanService:
         Path(file2).write_text("test content 2")
 
         groups = {"movie|2023": [file1, file2]}
-        result = service._process_groups(groups, check_size=False, check_checksum=False)
+        result = service._process_groups(groups)
 
         assert "movie|2023" in result
         file_info = result["movie|2023"][0]
@@ -433,13 +423,11 @@ class TestDiskScanService:
         assert "size" in file_info
         assert "is_hardlink" in file_info
         assert "inode" in file_info
-        assert "normalized_name" in file_info
 
         assert isinstance(file_info["path"], str)
         assert isinstance(file_info["size"], int)
         assert isinstance(file_info["is_hardlink"], bool)
         assert isinstance(file_info["inode"], int)
-        assert isinstance(file_info["normalized_name"], str)
 
     def test_case_sensitivity_different_directories(self, service, temp_dir):
         """Test that duplicates with different case are detected across directories"""

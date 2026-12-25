@@ -3,6 +3,7 @@ import { Card } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { PagePlaceholder } from "@/components/DefaultPageLayout";
 import { PlexServerSelect } from "@/components/PlexServerSelect";
 import {
   AlertCircle,
@@ -801,28 +802,21 @@ export default function Settings() {
     staleTime: 5 * 60 * 1000,
   });
 
-  if (plexPending || schedulerPending) {
-    return (
-      <div className="flex items-center justify-center min-h-[400px]">
-        <Loader2 className="w-8 h-8 animate-spin text-primary" />
-      </div>
-    );
+  // A form without what is saved would overwrite it
+  if (!plexConfig || !schedulerConfig) {
+    return <PagePlaceholder isPending={plexPending || schedulerPending} />;
   }
 
   // Use a key to force remount when config changes (React 19 pattern)
   const configKey = JSON.stringify({ plexConfig, schedulerConfig });
   return (
-    <SettingsContent
-      key={configKey}
-      initialConfig={plexConfig || {}}
-      schedulerConfig={schedulerConfig}
-    />
+    <SettingsContent key={configKey} initialConfig={plexConfig} schedulerConfig={schedulerConfig} />
   );
 }
 
 interface SettingsContentProps {
   initialConfig: Awaited<ReturnType<typeof configAPI.getAll>>;
-  schedulerConfig: Awaited<ReturnType<typeof configAPI.getSchedulerConfig>> | undefined;
+  schedulerConfig: Awaited<ReturnType<typeof configAPI.getSchedulerConfig>>;
 }
 
 function SettingsContent({
@@ -876,17 +870,17 @@ function SettingsContent({
 
   // Scheduler settings - initialized from prop (component remounts when schedulerConfig changes)
   const [scheduledScansEnabled, setScheduledScansEnabled] = useState(
-    initialSchedulerConfig?.enable_scheduled_scans ?? false
+    initialSchedulerConfig.enable_scheduled_scans
   );
   const [scanMode, setScanMode] = useState<"daily" | "interval">(
-    initialSchedulerConfig?.scan_schedule_mode ?? "daily"
+    initialSchedulerConfig.scan_schedule_mode
   );
-  const [scanTime, setScanTime] = useState(initialSchedulerConfig?.scheduled_scan_time ?? "02:00");
+  const [scanTime, setScanTime] = useState(initialSchedulerConfig.scheduled_scan_time);
   const [scanIntervalHours, setScanIntervalHours] = useState(
-    initialSchedulerConfig?.scan_interval_hours ?? 24
+    initialSchedulerConfig.scan_interval_hours
   );
   const [scheduledDeletionEnabled, setScheduledDeletionEnabled] = useState(
-    initialSchedulerConfig?.enable_scheduled_deletion ?? false
+    initialSchedulerConfig.enable_scheduled_deletion
   );
 
   function handleSaveConfiguration() {
@@ -897,16 +891,13 @@ function SettingsContent({
         await configAPI.updateArrQualityProfileSetting(preferArrQualityProfile);
         await configAPI.updateArrFollowKeptCopySetting(arrFollowKeptCopy);
 
-        // Build config object, only including non-empty values
         // Library selections are made on the Scan page, and the Plex token
         // in the setup wizard, so they are left out
         const config: Record<string, string> = {
           plex_server_name: selectedServer,
+          jellyfin_url: jellyfinUrl,
         };
 
-        if (jellyfinUrl) {
-          config.jellyfin_url = jellyfinUrl;
-        }
         // A blank secret means "leave the saved one alone", not "clear it"
         if (jellyfinApiKey) {
           config.jellyfin_api_key = jellyfinApiKey;
@@ -917,7 +908,7 @@ function SettingsContent({
           config.email_notifications_enabled = "true";
           config.notification_email = notificationEmail;
           config.smtp_host = smtpHost;
-          config.smtp_port = smtpPort;
+          config.smtp_port = smtpPort || "587";
           config.smtp_user = smtpUser;
           if (smtpPassword) config.smtp_password = smtpPassword;
         } else {
@@ -937,6 +928,18 @@ function SettingsContent({
           config.qbittorrent_url = qbitUrl;
           config.qbittorrent_username = qbitUsername;
           if (qbitPassword) config.qbittorrent_password = qbitPassword;
+        }
+
+        // An emptied address disconnects its service
+        if (!smtpHost) config.smtp_host = "";
+        if (!radarrUrl) config.radarr_url = "";
+        if (!sonarrUrl) config.sonarr_url = "";
+        if (!qbitUrl) config.qbittorrent_url = "";
+
+        // An empty value removes the stored one. What was empty before is left out:
+        // it may have been set since the form was opened
+        for (const [key, value] of Object.entries(config)) {
+          if (!value && !initialConfig[key as keyof typeof initialConfig]) delete config[key];
         }
 
         await setupAPI.saveConfig(config);
@@ -1003,13 +1006,11 @@ function SettingsContent({
     setQbitPassword("");
 
     // Reset scheduler settings
-    if (initialSchedulerConfig) {
-      setScheduledScansEnabled(initialSchedulerConfig.enable_scheduled_scans);
-      setScanMode(initialSchedulerConfig.scan_schedule_mode);
-      setScanTime(initialSchedulerConfig.scheduled_scan_time);
-      setScanIntervalHours(initialSchedulerConfig.scan_interval_hours);
-      setScheduledDeletionEnabled(initialSchedulerConfig.enable_scheduled_deletion);
-    }
+    setScheduledScansEnabled(initialSchedulerConfig.enable_scheduled_scans);
+    setScanMode(initialSchedulerConfig.scan_schedule_mode);
+    setScanTime(initialSchedulerConfig.scheduled_scan_time);
+    setScanIntervalHours(initialSchedulerConfig.scan_interval_hours);
+    setScheduledDeletionEnabled(initialSchedulerConfig.enable_scheduled_deletion);
     toast({
       title: "Changes discarded",
       description: <div>Your unsaved changes have been discarded.</div>,
@@ -1017,7 +1018,7 @@ function SettingsContent({
   }
 
   return (
-    <div className="space-y-6 md:space-y-8 animate-fade-in">
+    <div className="space-y-6 md:space-y-8">
       {/* Header */}
       <div>
         <h1 className="text-2xl md:text-3xl font-bold text-foreground">Settings</h1>

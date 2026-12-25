@@ -2,6 +2,7 @@
 Setup wizard API endpoints
 """
 
+import asyncio
 import logging
 from typing import Dict, List, Optional
 
@@ -358,7 +359,9 @@ async def test_email_connection(
         )
 
         # Send test email
-        success, error_msg = email_service.send_test_email(request.notification_email)
+        success, error_msg = await asyncio.to_thread(
+            email_service.send_test_email, request.notification_email
+        )
 
         if success:
             return ConnectionTestResponse(

@@ -226,6 +226,12 @@ All requested while another runs gets a 409, and the scheduled deletion waits.
 Two running together would both work through the same set, deleting and
 recording each of its files twice.
 
+A scan holds `deletion_lock` too, as it stores what it read minutes before, once every
+server and *arr has answered. While a scan or a deletion runs, whatever else changes
+the sets gets a 409: a deletion, a change of what to keep, a Plex logout and
+disconnecting Jellyfin. A scan waits for a deletion, and the scheduled deletion for a
+scan.
+
 `DeletionPipeline` (`services/deletion/pipeline.py`) works through a set like
 this:
 

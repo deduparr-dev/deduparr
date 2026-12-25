@@ -8,6 +8,7 @@ import shutil
 from itertools import zip_longest
 from pathlib import Path
 
+import httpx
 import pytest
 from unittest.mock import MagicMock, AsyncMock, call, patch
 
@@ -1955,3 +1956,44 @@ async def test_a_dry_run_reports_why_the_deletion_would_be_refused(
 
     with pytest.raises(ValueError, match="in another folder"):
         await pipeline.delete_file(unwanted.id)
+
+
+@pytest.mark.asyncio
+async def test_radarr_is_not_asked_while_a_write_is_open(
+    test_db, create_duplicate_set, create_duplicate_file, tmp_path
+):
+    """
+    SQLite has one writer at a time, and Radarr can take its time to delete a
+    file: another request's write failed meanwhile with "database is locked".
+    """
+    keep, drop = tmp_path / "keep.mkv", tmp_path / "drop.mkv"
+    dup_set = await create_duplicate_set()
+    for path in (keep, drop):
+        path.write_bytes(b"x")
+        file = await create_duplicate_file(
+            dup_set.id, file_path=str(path), file_size=1, keep=path == keep
+        )
+    test_db.add_all(
+        [
+            Config(key="radarr_url", value="http://radarr:7878"),
+            Config(key="radarr_api_key", value=encrypt_test_password("key")),
+        ]
+    )
+    await test_db.commit()
+    pooled = await (await test_db.connection()).get_raw_connection()
+    sqlite = pooled.driver_connection
+    asked = []
+
+    async def radarr(**request):
+        asked.append((request["method"], request["url"], sqlite.in_transaction))
+        if request["method"] == "DELETE":
+            return httpx.Response(200)
+        movie = {"id": 3, "path": str(tmp_path)}
+        movie["movieFile"] = {"id": 30, "path": str(drop)}
+        return httpx.Response(200, json=[movie] if request["url"] == "/movie" else {})
+
+    with patch("httpx.AsyncClient.request", side_effect=radarr):
+        await DeletionPipeline(test_db, dry_run=False).delete_file(file.id)
+
+    assert ("DELETE", "/moviefile/30") in [call[:2] for call in asked]
+    assert not any(write_open for *_, write_open in asked)

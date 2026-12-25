@@ -214,7 +214,7 @@ curl -X POST "http://localhost:8655/api/scan/duplicates/1/delete" \
 }
 ```
 
-One deletion runs at a time. A set's deletion or Delete All requested while another runs, from any tab, is answered `409` with `{"detail": "A deletion is already running"}` and deletes nothing. The scheduled deletion waits for it instead.
+One deletion runs at a time. A set's deletion or Delete All requested while another runs, from any tab, is answered `409` with `{"detail": "A deletion is already running"}` and deletes nothing. While a scan runs, the answer is `409` with `{"detail": "A scan is already running"}`. A change of what to keep is refused in the same way, and so are a Plex logout and disconnecting Jellyfin. The scheduled deletion waits instead, and a scan waits for a deletion.
 
 ## How File Selection Works
 

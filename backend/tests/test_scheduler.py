@@ -3,15 +3,20 @@ Tests for the scheduler service
 """
 
 import asyncio
-import pytest
+from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 from zoneinfo import ZoneInfo
 
+import pytest
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
 from app.core.config import settings
 from app.main import app, lifespan
+from app.services.deletion import pipeline
 from app.services.deletion.pipeline import deletion_lock
-from app.services.scan.runner import ScanTotals
+from app.services.scan.runner import ScanTotals, scan_lock
 from app.services.scheduler import (
     ScanScheduler,
     Schedule,
@@ -19,6 +24,7 @@ from app.services.scheduler import (
     load_schedule,
 )
 from app.models import Config
+from tests.conftest import WatchedLock
 
 
 def scans(**values) -> Schedule:
@@ -141,6 +147,8 @@ async def test_scheduled_deletion_waits_for_a_running_deletion(
     mock_deletion_service.return_value = AsyncMock()
     run = mock_deletion_service.return_value.run_scheduled_deletion
     run.return_value = {"sets_processed": 0, "files_deleted": 0, "errors": []}
+    test_db.add(Config(key="enable_scheduled_deletion", value="true"))
+    await test_db.commit()
 
     async with deletion_lock:
         scheduled = asyncio.create_task(ScanScheduler()._run_scheduled_deletion())
@@ -149,6 +157,55 @@ async def test_scheduled_deletion_waits_for_a_running_deletion(
 
     await asyncio.wait_for(scheduled, timeout=5)
     run.assert_called_once_with(dry_run=False, send_email=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enabled", ["true", "false"])
+@pytest.mark.parametrize("running", ["a scan", "a deletion", "a logout"])
+async def test_scheduled_deletion_can_be_switched_off_while_it_waits(
+    test_db: AsyncSession,
+    create_duplicate_set,
+    create_duplicate_file,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    running: str,
+    enabled: str,
+) -> None:
+    """A scan can take long, and what it finds would be deleted all the same."""
+    dup_set = await create_duplicate_set(media_server="disk")
+    drop, keep = tmp_path / "drop.mkv", tmp_path / "keep.mkv"
+    for path in (drop, keep):
+        path.write_bytes(b"x")
+        await create_duplicate_file(
+            dup_set.id, file_path=str(path), file_size=1, keep=path == keep
+        )
+    setting = Config(key="enable_scheduled_deletion", value="true")
+    test_db.add(setting)
+    await test_db.commit()
+    lock = WatchedLock()
+    held = "keep_lock" if running == "a logout" else "deletion_lock"
+    monkeypatch.setattr(pipeline, held, lock)
+    monkeypatch.setattr(
+        "app.services.scheduler.AsyncSessionLocal",
+        async_sessionmaker(test_db.bind, expire_on_commit=False),
+    )
+
+    # What runs ends, and what waited for it takes over. The scheduled deletion starts
+    # before that, or in between, when only the scan's own lock tells that it runs
+    async with scan_lock if running == "a scan" else nullcontext():
+        async with lock:
+            waiting = asyncio.create_task(lock.acquire())
+            await lock.waited_for.wait()
+            scheduled = asyncio.create_task(ScanScheduler()._run_scheduled_deletion())
+            if running != "a scan":
+                await asyncio.sleep(0)
+        await waiting
+        setting.value = enabled
+        await test_db.commit()
+        lock.release()
+    await scheduled
+
+    assert drop.exists() == (enabled == "false")
 
 
 @pytest.mark.asyncio

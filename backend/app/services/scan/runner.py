@@ -18,6 +18,7 @@ from sqlalchemy.orm import selectinload
 from app.models import DuplicateSet, ScoringRule
 from app.models.duplicate import DuplicateStatus, MediaType
 from app.services.arr.quality import ArrQualityRanker
+from app.services.deletion.pipeline import deletion_lock, keep_lock
 from app.services.media_server import (
     DuplicateGroup,
     MediaServerType,
@@ -36,10 +37,10 @@ from app.services.scan.scoring_engine import ScoringEngine
 
 logger = logging.getLogger(__name__)
 
-# Sets are only committed once a scan has read every library and stored every
-# group, so a second scan started meanwhile cannot see them and creates its own
-# set for each item it reaches first, which later scans then fail on.
-_scan_lock = asyncio.Lock()
+# A scan stores its sets once it has read every library, so a second one started
+# meanwhile could not see them and would create its own set for each item, which
+# later scans then fail on.
+scan_lock = asyncio.Lock()
 
 
 ALREADY_RUNNING = "A scan is already running"
@@ -85,16 +86,36 @@ async def run_scan(db: AsyncSession) -> ScanTotals:
     answered at once, with the reason in ``skipped``, instead of starting a
     second pass over the same items.
     """
-    if _scan_lock.locked():
+    if scan_lock.locked():
         logger.warning("A scan is already running - not starting another")
         return ScanTotals(skipped=[ALREADY_RUNNING])
 
-    async with _scan_lock:
-        return await _scan_every_server(db)
+    async with scan_lock, deletion_lock:
+        # A change of the sets that is under way is stored before they are read
+        async with keep_lock:
+            pass
+
+        # SQLite has one writer at a time, and the servers and the *arr can take
+        # minutes to answer: nothing is written before all of them have
+        with db.no_autoflush:
+            totals, shared = await _scan_every_server(db)
+        await _keep_files_other_episodes_need(db, shared)
+
+        # Committed here so every caller persists what it found; leaving it to
+        # them meant an API scan could report sets it never saved.
+        await db.commit()
+        return totals
 
 
-async def _scan_every_server(db: AsyncSession) -> ScanTotals:
-    """Scan every configured media server; ``run_scan`` makes sure only one does."""
+async def _scan_every_server(
+    db: AsyncSession,
+) -> Tuple[ScanTotals, Dict[str, List[Set[str]]]]:
+    """
+    Scan every configured media server; ``run_scan`` makes sure only one does.
+
+    Returns:
+        What it did, and the other files of each episode in a file with several
+    """
     scoring_engine = ScoringEngine()
     custom_rules = await get_custom_scoring_rules(db)
     totals = ScanTotals()
@@ -176,12 +197,7 @@ async def _scan_every_server(db: AsyncSession) -> ScanTotals:
             totals.sets_updated += updated
             totals.sets_removed += removed
 
-    await _keep_files_other_episodes_need(db, shared)
-
-    # Committed here so every caller persists what it found; leaving it to them
-    # meant an API scan could report sets it never saved.
-    await db.commit()
-    return totals
+    return totals, shared
 
 
 async def _keep_files_other_episodes_need(
@@ -282,7 +298,6 @@ async def _cleanup_stale_duplicate_sets(
             cleaned += 1
 
     if cleaned:
-        await db.flush()
         logger.info(
             f"Cleaned up {cleaned} stale PENDING duplicate set(s) for "
             f"{media_type.value} on {media_server}"
@@ -310,7 +325,8 @@ async def _process_duplicate_groups(
     sets_updated = 0
     sets_removed = 0
 
-    for group in groups:
+    # Two libraries over the same folder list the same item
+    for group in {group.item_id: group for group in groups}.values():
         existing = await db.execute(
             select(DuplicateSet)
             .options(selectinload(DuplicateSet.files))

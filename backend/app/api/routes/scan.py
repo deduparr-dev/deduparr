@@ -28,7 +28,12 @@ from app.services.media_server import (
     get_media_servers,
     save_selected_libraries,
 )
-from app.services.scan.runner import get_custom_scoring_rules, run_scan
+from app.services.scan.runner import (
+    ALREADY_RUNNING,
+    get_custom_scoring_rules,
+    run_scan,
+    scan_lock,
+)
 from app.services.scan.scoring_engine import ScoringEngine
 
 logger = logging.getLogger(__name__)
@@ -135,7 +140,8 @@ async def start_scan(
     cover the same libraries as the last manual one.
     """
     await get_configured_media_servers(db)
-    if scan_request.libraries is not None:
+    # Not when it is refused: the scan that runs can still have to read its own
+    if scan_request.libraries is not None and not scan_lock.locked():
         await save_selected_libraries(db, scan_request.libraries)
     totals = await run_scan(db)
 
@@ -277,23 +283,28 @@ def _with_notes(message: str, notes: List[str], dry_run: bool) -> str:
 DELETION_RUNNING = "A deletion is already running"
 
 
-def _refuse_during_a_deletion() -> None:
+def _refuse_while_sets_change() -> None:
+    # First, as a scan holds the deletion lock too
+    if scan_lock.locked():
+        raise HTTPException(status_code=409, detail=ALREADY_RUNNING)
     if deletion_lock.locked():
         raise HTTPException(status_code=409, detail=DELETION_RUNNING)
 
 
 @asynccontextmanager
 async def _one_deletion_at_a_time():
-    """Hold the deletion lock, or refuse at once while another deletion has it."""
-    _refuse_during_a_deletion()
+    """Hold the deletion lock, or refuse at once while a scan or a deletion has it."""
+    _refuse_while_sets_change()
     async with deletion_lock:
         yield
 
 
-async def _before_any_deletion() -> AsyncIterator[None]:
-    """Have a deletion that starts wait for the request, or refuse during one."""
+async def before_any_deletion() -> AsyncIterator[None]:
+    """Have a deletion or scan that starts wait for the request, or refuse during one."""
+    # At once, and again after a wait
+    _refuse_while_sets_change()
     async with keep_lock:
-        _refuse_during_a_deletion()
+        _refuse_while_sets_change()
         yield
 
 
@@ -308,7 +319,7 @@ async def delete_all_duplicate_sets(
     Which file survives is whatever the scan already marked as keep, so the
     criteria are the scoring rules and the optional *arr quality profile
     preference. Runs the same pipeline as the scheduled deletion, and is
-    refused with a 409 while another deletion runs.
+    refused with a 409 while another deletion or a scan runs.
 
     Args:
         delete_request: Contains dry_run flag (default True for safety)
@@ -359,7 +370,7 @@ async def delete_duplicate_set(
     """
     Delete duplicate files from a set, keeping only the highest-scored file
 
-    Refused with a 409 while another deletion runs.
+    Refused with a 409 while another deletion or a scan runs.
 
     Args:
         set_id: ID of the duplicate set
@@ -465,7 +476,7 @@ class UpdateFileKeepResponse(BaseModel):
 
 @router.patch(
     "/duplicates/{set_id}/files/{file_id}",
-    dependencies=[Depends(_before_any_deletion)],
+    dependencies=[Depends(before_any_deletion)],
 )
 async def update_file_keep_flag(
     set_id: int,
@@ -482,7 +493,7 @@ async def update_file_keep_flag(
     Validation:
     - At least one file must remain marked as keep=True
     - Cannot modify files in PROCESSED sets
-    - Refused with a 409 while a deletion runs
+    - Refused with a 409 while a deletion or a scan runs
     """
     duplicate_set = await _get_set(set_id, db)
 

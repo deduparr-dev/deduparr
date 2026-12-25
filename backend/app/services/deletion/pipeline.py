@@ -89,11 +89,14 @@ def _holds(folder: str, paths: Collection[str]) -> bool:
     )
 
 
-def _check_kept_files_stay(
-    file: DuplicateFile, kept_files: list[DuplicateFile]
+def _check_disk_is_as_scanned(
+    file: DuplicateFile,
+    kept_files: list[DuplicateFile],
+    unwanted_files: list[DuplicateFile],
 ) -> None:
     """
-    Refuse to delete a file when that could take a kept one, as the disk is now.
+    Refuse to delete a file when that could take a kept one, as the disk is now, or
+    when one of the set's files to delete was replaced: the new one can be better.
 
     Plex and Jellyfin list the same files as two sets, which can keep different
     copies: deleting through one can take the other's kept file. Since the scan,
@@ -108,6 +111,13 @@ def _check_kept_files_stay(
         raise ValueError(
             "a file to keep is not on disk as the scan found it. Scan again."
         )
+
+    if any(
+        os.path.isfile(unwanted.file_path)
+        and os.path.getsize(unwanted.file_path) != unwanted.file_size
+        for unwanted in unwanted_files
+    ):
+        raise ValueError("a file to delete was replaced since the scan. Scan again.")
 
     folder, name = os.path.split(file.file_path)
     for step in [step for kept in kept_files for step in _steps(kept.file_path)]:
@@ -321,7 +331,7 @@ class DeletionPipeline:
             on_disk = os.path.isfile(file.file_path)
             links = os.stat(file.file_path).st_nlink if on_disk else 0
             try:
-                _check_kept_files_stay(file, kept)
+                _check_disk_is_as_scanned(file, kept, unwanted)
                 history = await self.delete_file(file.id)
             except Exception as e:
                 outcome.errors.append(f"Failed to delete {file.file_path}: {e}")

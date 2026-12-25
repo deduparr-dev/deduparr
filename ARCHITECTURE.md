@@ -223,7 +223,7 @@ this:
 
 ```mermaid
 flowchart TD
-    Set["Delete a duplicate set"] --> Kept{"Before each file: is every kept file on disk<br/>as scanned, and not at the path of this one?"}
+    Set["Delete a duplicate set"] --> Kept{"Before each file: is every kept file on disk<br/>as scanned and not at the path of this one, and<br/>no file to delete there with another size?"}
     Kept -->|"No: leave the file"| Pending["Report an error,<br/>the set stays PENDING for a retry"]
     Kept -->|Yes| Stages
 
@@ -272,7 +272,9 @@ folder of the *arr covers; it is never moved, and the result says so.
 
 Plex and Jellyfin list the same files as two sets, each with its own choice of
 what to keep. So a file is only deleted while every file its set keeps is on disk
-with the size the scan saw, and none of them is at its path through a link. A keep
+with the size the scan saw, and none of them is at its path through a link. Nor is
+anything deleted when one of the set's files to delete is there with another size, as
+a better file can have taken its place. A keep
 toggle reaches the same file in the other server's pending set, and a file both list
 counts once. A file the other set already deleted is not an error, and a
 hardlink frees nothing while another link stays, so a set reports what it really

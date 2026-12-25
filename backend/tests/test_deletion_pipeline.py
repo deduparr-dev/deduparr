@@ -1237,6 +1237,28 @@ async def test_delete_set_leaves_a_kept_file_that_is_where_another_was(
     assert problem in outcome.errors[0]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("dry_run", [False, True])
+async def test_delete_set_leaves_a_file_replaced_since_the_scan(
+    test_db: AsyncSession, set_of, seeding, tmp_path: Path, dry_run: bool
+) -> None:
+    """The new file can be better than the one to keep: only a scan can tell."""
+    seeding({})
+    best, worst, bad = (tmp_path / name for name in ("a.mkv", "b.mkv", "c.mkv"))
+    set_id = await set_of({best: True, worst: False, bad: False}, (9, 5, 7))
+    bad.write_bytes(b"x" * 11)
+
+    dup_set = await _with_files(test_db, set_id)
+    outcome = await DeletionPipeline(test_db, dry_run=dry_run).delete_set(dup_set)
+
+    assert bad.stat().st_size == 11 and best.exists() and worst.exists()
+    assert outcome.files_deleted == 0
+    assert ["replaced since the scan" in error for error in outcome.errors] == [
+        True
+    ] * 2
+    assert dup_set.status == DuplicateStatus.PENDING
+
+
 def _link_twice(unwanted: Path, kept: Path) -> None:
     (kept.parent / "current.mkv").symlink_to(unwanted)
     kept.symlink_to("current.mkv")

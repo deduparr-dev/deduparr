@@ -169,6 +169,35 @@ async def test_run_scan_drops_sets_the_server_no_longer_reports(test_db):
     assert totals.sets_removed == 1
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "found",
+    [{"a": 10, "b": 5, "c": 7}, {"a": 10, "b": 4}, {"a": 5, "b": 10}],
+    ids=["a new copy", "a replaced copy", "copies that swapped names"],
+)
+async def test_run_scan_counts_the_sets_it_ranked_again(
+    test_db: AsyncSession, found: dict[str, int]
+) -> None:
+    """It said "0 updated". The other set, in which nothing changed, does not count."""
+    server = _server(
+        MediaServerType.PLEX,
+        [{"key": "1", "title": "Movies", "type": "movie", "count": 1}],
+    )
+    for files in ({"a": 10, "b": 5}, found):
+        changing = DuplicateGroup(
+            item_id="changing",
+            title="A Movie",
+            files=[
+                MediaMetadata(f"/m/{name}.mkv", size, inode=ord(name))
+                for name, size in files.items()
+            ],
+        )
+        server.find_duplicate_movies.return_value = [_group("unchanged"), changing]
+        totals = await _scan(test_db, [server], ["Movies"])
+
+    assert (totals.sets_created, totals.sets_updated) == (0, 1)
+
+
 def _two_movie_libraries():
     server = _server(
         MediaServerType.JELLYFIN,

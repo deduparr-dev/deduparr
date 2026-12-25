@@ -29,6 +29,7 @@ from app.services.media_server.file_probe import probe_file
 from app.services.scan.helpers import (
     cleanup_stale_set,
     create_duplicate_set,
+    has_changed,
     validate_duplicate_files,
     verify_and_update_existing_set,
 )
@@ -365,6 +366,7 @@ async def _process_duplicate_groups(
             continue
 
         if existing_set:
+            changed = has_changed(existing_set, group.files)
             set_valid, files_removed = await verify_and_update_existing_set(
                 db,
                 existing_set,
@@ -376,7 +378,7 @@ async def _process_duplicate_groups(
             )
             if not set_valid:
                 sets_removed += 1
-            elif files_removed:
+            elif changed:
                 sets_updated += 1
                 logger.info(
                     f"Updated duplicate set '{group.title}' "

@@ -381,6 +381,8 @@ export default function SetupWizard() {
         if (choice.plex && plexAuthToken) {
           config.plex_auth_token = plexAuthToken;
           config.plex_server_name = plexServerName;
+          // A URL saved in Settings can be another server's
+          config.plex_server_url = "";
         }
         if (choice.jellyfin && jellyfinUrl && jellyfinApiKey) {
           config.jellyfin_url = jellyfinUrl;

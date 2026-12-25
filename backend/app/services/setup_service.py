@@ -158,8 +158,8 @@ class SetupService:
         Args:
             auth_token: Encrypted Plex authentication token, blank for the stored one
             server_name: Name of the Plex server
-            server_url: Where to reach the server, without plex.tv; blank to find
-                it through plex.tv
+            server_url: Where to reach the server, without plex.tv, with the stored
+                token; blank to find it through plex.tv
 
         Returns:
             Dictionary with connection test results
@@ -170,7 +170,7 @@ class SetupService:
         try:
             if server_url:
                 token = await self.secret_or_stored(
-                    "plex_auth_token", auth_token, "plex_server_url", server_url
+                    "plex_auth_token", "", "plex_server_url", server_url
                 )
                 if not token:
                     return {
@@ -178,9 +178,8 @@ class SetupService:
                         "error": "Save the server URL before testing it: the stored "
                         "Plex token is only sent to the saved one",
                     }
-                return PlexService(
-                    encrypted_token=token, server_url=server_url
-                ).test_connection()
+                plex_service = PlexService(encrypted_token=token, server_url=server_url)
+                return await asyncio.to_thread(plex_service.test_connection)
 
             auth_token = await self.secret_or_stored("plex_auth_token", auth_token)
 

@@ -5,6 +5,7 @@ import threading
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from plexapi.exceptions import Unauthorized
 
 from app.models import Config
 from app.services.media_server import (
@@ -386,11 +387,17 @@ async def test_plex_adapter_reaches_plex_at_its_url_without_plex_tv(test_db):
         patch("app.services.media_server.plex_service.PlexServer") as server,
     ):
         server.return_value.fetchItem.return_value = MagicMock(locations=[])
-        assert await PlexAdapter(test_db).refresh_item("12") is True
+        adapter = PlexAdapter(test_db)
+        assert await adapter.refresh_item("12") is True
+        assert await adapter.refresh_item("13") is True
+        server.assert_called_once_with(
+            baseurl="http://192.168.1.10:32400", token="plex-token", timeout=10
+        )
 
-    server.assert_called_once_with(
-        baseurl="http://192.168.1.10:32400", token="plex-token", timeout=10
-    )
+        # Nor when nothing answers there, or it refuses the token
+        for error in (ConnectionError, Unauthorized):
+            server.side_effect = error
+            assert await PlexAdapter(test_db).refresh_item("12") is False
     plex_tv.assert_not_called()
 
 

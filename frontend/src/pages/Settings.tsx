@@ -992,6 +992,7 @@ function SettingsContent({
         // in the setup wizard, so they are left out
         const config: Record<string, string> = {
           plex_server_name: selectedServer,
+          plex_server_url: plexServerUrl,
           jellyfin_url: jellyfinUrl,
         };
 
@@ -1046,7 +1047,6 @@ function SettingsContent({
         await configAPI.setValue("sonarr_path_mappings", sonarrPathMappings);
         await configAPI.setValue("radarr_reference_quality_profile", referenceProfiles.radarr);
         await configAPI.setValue("sonarr_reference_quality_profile", referenceProfiles.sonarr);
-        await configAPI.setValue("plex_server_url", plexServerUrl);
 
         // Invalidate caches to refetch fresh data from backend
         queryClient.invalidateQueries({ queryKey: ["config"] });

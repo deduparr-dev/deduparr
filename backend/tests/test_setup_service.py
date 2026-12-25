@@ -2,6 +2,7 @@
 Tests for setup service
 """
 
+import threading
 from functools import partial
 
 import pytest
@@ -153,21 +154,28 @@ async def test_test_plex_connection_sends_the_token_only_to_the_saved_url(test_d
     await test_db.commit()
     setup_service = SetupService(test_db)
 
+    called_in = []
     with patch("app.services.media_server.plex_service.PlexServer") as server:
-        elsewhere = await setup_service.test_plex_connection(
-            "", "", "http://elsewhere:32400"
+        server.side_effect = lambda **_: (
+            called_in.append(threading.current_thread()) or server.return_value
         )
-        server.assert_not_called()
+        for token in ("", "typed-token"):
+            elsewhere = await setup_service.test_plex_connection(
+                token, "", "http://elsewhere:32400"
+            )
+            server.assert_not_called()
+            assert elsewhere["success"] is False
+            assert "Save the server URL" in elsewhere["error"]
         saved = await setup_service.test_plex_connection(
             "", "", "http://192.168.1.10:32400"
         )
 
-    assert elsewhere["success"] is False
-    assert "Save the server URL" in elsewhere["error"]
     assert saved["success"] is True
     server.assert_called_once_with(
         baseurl="http://192.168.1.10:32400", token="plex-token", timeout=10
     )
+    # A server that does not answer must not hold up the API
+    assert called_in != [threading.main_thread()]
 
 
 @pytest.mark.asyncio

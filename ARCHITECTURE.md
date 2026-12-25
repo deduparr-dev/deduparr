@@ -134,9 +134,10 @@ sequenceDiagram
 ```
 
 `PlexService` reads the token back on demand to connect to the server: at
-`plex_server_url` when one is set in Settings, with no plex.tv call at all, or
-else through plex.tv, which lists the server's addresses and relays it when none
-answers. A connection test sends the stored token only to the stored URL.
+`plex_server_url` when one is set in Settings, so that a scan and a deletion ask
+plex.tv nothing, or else through plex.tv, which lists the server's addresses and
+relays it when none answers. The setup wizard always goes through plex.tv, and
+forgets the URL when it saves Plex. A connection test sends the stored token only to the stored URL.
 
 **Security Features:**
 - **Encrypted secrets**: tokens, API keys and passwords are stored encrypted with Fernet (`cryptography`), under a key derived from the key file; startup converts older signed or plain values. The API returns a set secret only as `SECRET_MASK`, and sending the mask or a blank back keeps the stored one, until its service is disconnected by emptying the URL. A connection test sends a stored secret only to the server stored with it

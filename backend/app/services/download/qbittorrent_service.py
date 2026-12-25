@@ -1,12 +1,19 @@
 """
 qBittorrent service for media library management
+
+qbittorrentapi is synchronous, and finding a file asks for the files of every
+torrent, so each call is dispatched to a worker thread and never blocks the
+event loop.
 """
 
+import asyncio
 import logging
 import os
+import re
+from contextlib import suppress
 from typing import Dict, NamedTuple, Optional
 
-from qbittorrentapi import APIConnectionError, Client, LoginFailed
+from qbittorrentapi import APIConnectionError, Client, LoginFailed, TorrentFile
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.services.media_server.file_probe import is_sample_file, is_video_file
@@ -22,10 +29,30 @@ class TorrentMatch(NamedTuple):
     count: int
     # Another feature-length video is in the same torrent, as in a season pack
     holds_other_videos: bool
+    # The path and size of every file in the torrent
+    files: tuple[tuple[str, int], ...] = ()
 
 
 def _normalized_name(path: str) -> str:
     return os.path.basename(path).lower().replace(" ", ".")
+
+
+def _is_sample(file: TorrentFile, video: TorrentFile, is_episode: bool) -> bool:
+    """
+    Whether a torrent's file is a sample or an extra of a video beside it.
+
+    Its name says so, but an episode's title can have such a word too, or the
+    series: another episode has other numbers, or about the same size.
+    """
+    # The name of a folder they share says nothing about it
+    own = file.name[len(os.path.commonpath([file.name, video.name])) :]
+    numbers = re.findall(r"\d+", own)
+    video_numbers = re.findall(r"\d+", os.path.basename(video.name))
+    return (
+        is_sample_file(own)
+        and file.size < video.size * 2 / 3
+        and (not is_episode or numbers == video_numbers[: len(numbers)])
+    )
 
 
 class QBittorrentService(BaseExternalService):
@@ -52,7 +79,7 @@ class QBittorrentService(BaseExternalService):
                 username=config["username"],
                 password=config["password"],
             )
-            client.auth_log_in()
+            await asyncio.to_thread(client.auth_log_in)
             return client
         except LoginFailed:
             # qbittorrent-api raises it without a message
@@ -61,7 +88,7 @@ class QBittorrentService(BaseExternalService):
             raise ValueError(f"qBittorrent connection failed: {e}")
 
     async def find_item_by_file_path(
-        self, file_path: str, file_size: int
+        self, file_path: str, file_size: int, is_episode: bool = False
     ) -> Optional[TorrentMatch]:
         """
         Find the torrent holding a file.
@@ -74,14 +101,17 @@ class QBittorrentService(BaseExternalService):
         Args:
             file_path: Path to the file, as the media server or this container sees it
             file_size: Its size in bytes
+            is_episode: Whether the torrent can be a season pack
         """
         client = await self._get_client()
         wanted_name = _normalized_name(file_path)
 
         try:
             holders = []
-            for torrent in client.torrents_info():
-                files = client.torrents_files(torrent_hash=torrent.hash)
+            for torrent in await asyncio.to_thread(client.torrents_info):
+                files = await asyncio.to_thread(
+                    client.torrents_files, torrent_hash=torrent.hash
+                )
                 found = next(
                     (
                         f
@@ -95,25 +125,28 @@ class QBittorrentService(BaseExternalService):
                     None,
                 )
                 if found is not None:
-                    holders.append((torrent.hash, files, found))
+                    holders.append((torrent, files, found))
 
             if not holders:
                 logger.info(f"No torrent holds {file_path}")
                 return None
 
-            torrent_hash, files, found = holders[0]
+            torrent, files, found = holders[0]
             logger.info(
-                f"Torrent {torrent_hash} holds {file_path} "
+                f"Torrent {torrent.hash} holds {file_path} "
                 f"({len(holders)} torrent(s) in total)"
             )
             return TorrentMatch(
-                hash=torrent_hash,
+                hash=torrent.hash,
                 count=len(holders),
                 holds_other_videos=any(
                     f is not found
                     and is_video_file(f.name)
-                    and not is_sample_file(f.name)
+                    and not _is_sample(f, found, is_episode)
                     for f in files
+                ),
+                files=tuple(
+                    (os.path.join(torrent.save_path, f.name), f.size) for f in files
                 ),
             )
         except Exception as e:
@@ -133,13 +166,26 @@ class QBittorrentService(BaseExternalService):
         """
         client = await self._get_client()
 
-        try:
-            client.torrents_delete(delete_files=delete_files, torrent_hashes=item_hash)
+        def remove() -> None:
+            try:
+                client.torrents_delete(
+                    delete_files=delete_files, torrent_hashes=item_hash
+                )
+            except Exception as e:
+                logger.error(f"Error removing item {item_hash}: {e}")
+                raise
             logger.info(f"Removed item {item_hash} (delete_files={delete_files})")
-            return True
-        except Exception as e:
-            logger.error(f"Error removing item {item_hash}: {e}")
-            raise
+
+        removal = asyncio.create_task(asyncio.to_thread(remove))
+        try:
+            await asyncio.shield(removal)
+        finally:
+            # A cancelled deletion keeps its lock until qBittorrent is done
+            while not removal.done():
+                with suppress(asyncio.CancelledError):
+                    await asyncio.wait([removal])
+            removal.exception()  # Logged by remove(), asyncio need not report it
+        return True
 
     async def test_connection(self) -> Dict[str, str | bool]:
         """
@@ -151,7 +197,7 @@ class QBittorrentService(BaseExternalService):
         """
         try:
             client = await self._get_client()
-            version = client.app_version()
+            version = await asyncio.to_thread(client.app_version)
             return {"success": True, "version": version}
         except Exception as e:
             logger.error(f"qBittorrent connection test failed: {e}")

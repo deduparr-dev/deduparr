@@ -29,15 +29,7 @@ class RadarrService(BaseExternalService):
         self._client: Optional[RadarrClient] = None
 
     async def find_movie_by_file_path(self, file_path: str) -> Optional[MediaItem]:
-        """
-        Find movie by file path using filename matching (path-agnostic)
-
-        Args:
-            file_path: Full path to the movie file from Plex
-
-        Returns:
-            Movie data if found, None otherwise
-        """
+        """The movie whose file Radarr keeps at exactly this path, if any"""
         client = await self._get_client()
         return await find_movie_by_file_path(client, file_path, logger)
 

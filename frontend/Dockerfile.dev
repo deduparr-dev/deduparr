@@ -4,7 +4,7 @@ FROM node:26-alpine
 WORKDIR /app
 
 # Copy package files
-COPY package*.json ./
+COPY package*.json .npmrc ./
 
 # Install dependencies from the registry .npmrc pins
 RUN npm install

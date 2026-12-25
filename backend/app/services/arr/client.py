@@ -350,7 +350,8 @@ class ArrClient:
         What the *arr reads from the name of a file it has not imported.
 
         Not /manualimport, which answers "Unknown" for such a file when it is
-        given the item's ID, and no quality from Sonarr when it is not.
+        given the item's ID, and no quality from Sonarr when it is not. Without
+        /parse's custom format score, which is 0 when the name matches no item.
         """
         endpoint = "/parse"
         answer = _as_object(
@@ -365,7 +366,6 @@ class ArrClient:
             {
                 "path": file_path,
                 "quality": info.get("quality"),
-                "customFormatScore": answer.get("customFormatScore"),
                 "customFormats": answer.get("customFormats"),
             },
         )

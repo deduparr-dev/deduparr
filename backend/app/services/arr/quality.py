@@ -315,9 +315,6 @@ class ArrQualityRanker:
             qualities: Dict[str, ArrQuality] = {}
             for path in file_paths:
                 resource = resources.get(path) or await client.parse_file(path)
-                if not media_item:
-                    # The score is that of an item the name matches, or 0
-                    resource.pop("customFormatScore", None)
                 quality = build_arr_quality(resource, profile)
                 if quality is None:
                     raise ArrQualityUnavailable(

@@ -29,21 +29,7 @@ class SonarrService(BaseExternalService):
         self._client: Optional[SonarrClient] = None
 
     async def find_episode_by_file_path(self, file_path: str) -> Optional[Episode]:
-        """
-        Find episode by file path using the episodefile API endpoint
-
-        This is MUCH more efficient than iterating through all series and episodes.
-        Old approach: O(n) API calls where n = number of series (could be 100+)
-        New approach: O(1) API call to get all episode files directly
-
-        Uses filename matching (path-agnostic) to handle different mount points.
-
-        Args:
-            file_path: Full path to the episode file from Plex
-
-        Returns:
-            Episode data with episodeFile if found, None otherwise
-        """
+        """The file Sonarr keeps at exactly this path, if any"""
         client = await self._get_client()
         return await find_episode_by_file_path(client, file_path, logger)
 

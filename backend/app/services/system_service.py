@@ -139,9 +139,9 @@ class SystemService:
         # Get database file size if using SQLite
         db_size = None
         if settings.database_url.startswith("sqlite"):
-            db_path = settings.database_url.replace("sqlite+aiosqlite:///", "")
-            if Path(db_path).exists():
-                db_size = Path(db_path).stat().st_size
+            db_path = Path(sqlalchemy.make_url(settings.database_url).database)
+            if db_path.exists():
+                db_size = db_path.stat().st_size
 
         # Get the schedule in effect
         scheduler_enabled = False

@@ -115,7 +115,6 @@ export default defineConfig({
         DATABASE_URL: `sqlite:///${path.join(E2E_TMP, "e2e.db")}`,
         ENCRYPTION_KEY_FILE: path.join(E2E_TMP, ".encryption_key"),
         CONFIG_DIR: E2E_TMP,
-        MEDIA_DIR,
         // DEBUG unlocks /api/scan/dev/disk-scan, the only way a spec can
         // create duplicate sets without a real Plex server.
         LOG_LEVEL: "DEBUG",
@@ -125,7 +124,7 @@ export default defineConfig({
     },
     {
       // Serve the real production build, proxying /api to the test backend.
-      command: "npm run build && npm run preview",
+      command: `npm run build && npm run preview -- --port ${FRONTEND_PORT}`,
       cwd: ROOT_DIR,
       url: FRONTEND_URL,
       reuseExistingServer: !process.env.CI,

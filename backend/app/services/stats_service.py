@@ -2,14 +2,20 @@
 Statistics service for dashboard
 """
 
+from collections import Counter
 from datetime import datetime
 
 from pydantic import BaseModel, ConfigDict, field_serializer
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models.duplicate import DuplicateFile, DuplicateSet, DuplicateStatus
-from app.models.history import DeletionHistory
+from app.models import (
+    DeletionHistory,
+    DuplicateFile,
+    DuplicateSet,
+    DuplicateStatus,
+    MediaType,
+)
 
 
 class DashboardStats(BaseModel):
@@ -20,6 +26,8 @@ class DashboardStats(BaseModel):
     total_duplicates: int  # Number of unique items (movies/episodes) with duplicates
     total_duplicate_files: int  # Total number of duplicate files across all sets
     pending_duplicates: int
+    pending_movies: int
+    pending_episodes: int
     approved_duplicates: int
     processed_duplicates: int
     space_to_reclaim: int
@@ -98,7 +106,7 @@ class StatsService:
         """Get comprehensive dashboard statistics"""
         total_duplicates = await self._count_duplicates()
         total_files = await self._count_duplicate_files()
-        status_counts = await self._count_by_status()
+        counts = await self._count_by_status()
 
         total_space = await self._sum_space_to_reclaim()
         deletion_counts = await self._count_deletions()
@@ -106,9 +114,11 @@ class StatsService:
         return DashboardStats(
             total_duplicates=total_duplicates,
             total_duplicate_files=total_files,
-            pending_duplicates=status_counts.get(DuplicateStatus.PENDING, 0),
-            approved_duplicates=status_counts.get(DuplicateStatus.APPROVED, 0),
-            processed_duplicates=status_counts.get(DuplicateStatus.PROCESSED, 0),
+            pending_duplicates=counts[DuplicateStatus.PENDING],
+            pending_movies=counts[DuplicateStatus.PENDING, MediaType.MOVIE],
+            pending_episodes=counts[DuplicateStatus.PENDING, MediaType.EPISODE],
+            approved_duplicates=counts[DuplicateStatus.APPROVED],
+            processed_duplicates=counts[DuplicateStatus.PROCESSED],
             space_to_reclaim=total_space,
             total_deletions=deletion_counts["total"],
             successful_deletions=deletion_counts["successful"],
@@ -169,16 +179,21 @@ class StatsService:
         result = await self.db.execute(stmt)
         return result.scalar() or 0
 
-    async def _count_by_status(self) -> dict[DuplicateStatus, int]:
-        """Count duplicate sets by status"""
-        stmt = select(DuplicateSet.status, func.count(DuplicateSet.id)).group_by(
-            DuplicateSet.status
-        )
+    async def _count_by_status(
+        self,
+    ) -> Counter[DuplicateStatus | tuple[DuplicateStatus, MediaType]]:
+        """Count duplicate sets by status, and by status and media type"""
+        stmt = select(
+            DuplicateSet.status, DuplicateSet.media_type, func.count(DuplicateSet.id)
+        ).group_by(DuplicateSet.status, DuplicateSet.media_type)
 
         result = await self.db.execute(stmt)
-        rows = result.all()
 
-        return {status: count for status, count in rows}
+        counts = Counter()
+        for status, media_type, count in result.all():
+            counts[status] += count
+            counts[status, media_type] = count
+        return counts
 
     async def _sum_space_to_reclaim(self) -> int:
         """Sum the space that deleting every pending set reclaims"""

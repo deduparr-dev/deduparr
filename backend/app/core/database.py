@@ -6,8 +6,11 @@ import asyncio
 from datetime import datetime, timezone
 from pathlib import Path
 
+from sqlalchemy import event
+from sqlalchemy.engine.interfaces import DBAPIConnection
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.orm import declarative_base
+from sqlalchemy.pool import ConnectionPoolEntry
 
 from app.core.config import settings
 
@@ -28,6 +31,20 @@ if settings.database_type == "sqlite":
         future=True,
         connect_args={"check_same_thread": False},
     )
+
+    @event.listens_for(engine.sync_engine, "connect")
+    def tune_connection(
+        connection: DBAPIConnection, _entry: ConnectionPoolEntry
+    ) -> None:
+        """The settings that SQLite does not keep in the file"""
+        cursor = connection.cursor()
+        # Or each commit waits for the disk, and every other write for the commit
+        cursor.execute("PRAGMA synchronous = NORMAL")
+        cursor.execute("PRAGMA cache_size = -64000")
+        cursor.execute("PRAGMA temp_store = MEMORY")
+        cursor.execute("PRAGMA mmap_size = 268435456")
+        cursor.close()
+
 else:
     # PostgreSQL async engine
     engine = create_async_engine(
@@ -93,24 +110,10 @@ async def init_db():
     await asyncio.to_thread(_upgrade_schema)
 
     async with engine.begin() as conn:
-        # Apply SQLite optimizations
         if settings.database_type == "sqlite":
             await conn.execute(text("PRAGMA journal_mode = WAL"))
-            await conn.execute(text("PRAGMA synchronous = NORMAL"))
-            await conn.execute(text("PRAGMA cache_size = -64000"))
-            await conn.execute(text("PRAGMA temp_store = MEMORY"))
-            await conn.execute(text("PRAGMA mmap_size = 268435456"))
 
             print("✅ SQLite optimizations applied (WAL mode, caching, mmap)")
-
-
-async def get_db():
-    """Dependency to get database session"""
-    async with AsyncSessionLocal() as session:
-        try:
-            yield session
-        finally:
-            await session.close()
 
 
 def _upgrade_schema() -> None:

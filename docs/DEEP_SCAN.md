@@ -26,5 +26,5 @@ server reports; a library without paths is skipped with a warning.
 - `app/services/scan/disk_scan.py`: `DiskScanService`, the filesystem walk and
   its matching strategies
 - `app/services/scan/orchestrator.py`: runs the media server scan, then the
-  disk pass, and logs what only the disk pass found
+  disk pass in a worker thread, and logs what only the disk pass found
 - Stored as the config key `enable_deep_scan` (`"true"` or `"false"`)

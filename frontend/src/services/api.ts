@@ -222,6 +222,8 @@ export interface AppConfig {
   qbittorrent_password?: string;
   enable_deep_scan?: string; // "true" or "false" string from backend
   prefer_arr_quality_profile?: string; // "true" or "false" string from backend
+  radarr_reference_quality_profile?: string; // the name of one of Radarr's quality profiles
+  sonarr_reference_quality_profile?: string; // the name of one of Sonarr's quality profiles
   arr_follow_kept_copy?: string; // on unless "false"
   jellyfin_url?: string;
   jellyfin_api_key?: string;
@@ -415,6 +417,8 @@ export interface ArrQualityProfileSetting {
   enabled: boolean;
 }
 
+export type ArrName = "radarr" | "sonarr";
+
 export interface SchedulerConfig {
   enable_scheduled_scans: boolean;
   scan_schedule_mode: "daily" | "interval";
@@ -438,6 +442,9 @@ export const configAPI = {
     putAPI<ArrQualityProfileSetting, { enabled: boolean }>("/api/config/arr-quality-profile", {
       enabled,
     }),
+
+  getArrQualityProfiles: (arr: ArrName) =>
+    fetchAPI<string[]>(`/api/config/arr-quality-profile/${arr}/profiles`),
 
   // Point the Radarr/Sonarr item at the kept copy's folder when deleting the file it tracks
   updateArrFollowKeptCopySetting: (enabled: boolean) =>

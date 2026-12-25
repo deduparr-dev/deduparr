@@ -256,6 +256,20 @@ If any file in a duplicate set cannot be evaluated (no matching movie/series, *a
 
 The setting applies when a duplicate set is created, or re-ranked because its files changed. Existing pending sets and keep choices made by hand are left as they are.
 
+A title Radarr/Sonarr does not track has no quality profile, so it uses Deduparr's score. To rank those titles as well, choose one of the *arr's profiles for them below the same setting, or use the API:
+
+```bash
+# The names of Radarr's profiles
+curl http://localhost:8655/api/config/arr-quality-profile/radarr/profiles
+
+# Rank movies Radarr does not track by one of them (an empty value switches it off)
+curl -X PUT http://localhost:8655/api/config/radarr_reference_quality_profile \
+  -H "Content-Type: application/json" \
+  -d '{"value": "HD-1080p"}'
+```
+
+For series, use `sonarr` in place of `radarr`. Every file of such a title is read from its name with `parse`.
+
 > **Paths:** Deduparr matches files by the path the media server reports, so Radarr/Sonarr have to see your media under the same paths, or have [path mappings](../DEPLOYMENT.md#when-the-media-server-and-radarrsonarr-see-different-paths), as for deletion.
 
 ### Let the *arr follow the kept copy (optional)

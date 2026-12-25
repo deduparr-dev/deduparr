@@ -330,6 +330,8 @@ Deduparr relies on:
   reads the quality and custom formats on both. It guesses the resolution a name
   leaves out (720p for `Film (2020).mkv`), where an import takes the file's own.
 - Sonarr's episode files do not name their episodes.
+- `/parse` scores custom formats by the profile of the item its title matches,
+  and gives 0 when none does; the custom formats themselves do not need an item.
 - `RescanMovie`/`RescanSeries` re-read one item from disk, or every item when
   given no id.
 - `DownloadedMoviesScan`/`DownloadedEpisodesScan` refuse a folder that belongs

@@ -25,6 +25,7 @@ class PlexConnectionTest(BaseModel):
 
     auth_token: str
     server_name: str
+    server_url: str = ""
 
 
 class JellyfinConnectionTest(BaseModel):
@@ -225,7 +226,7 @@ async def test_plex_connection(
     """
     setup_service = SetupService(db)
     result = await setup_service.test_plex_connection(
-        request.auth_token, request.server_name
+        request.auth_token, request.server_name, request.server_url
     )
     return result
 

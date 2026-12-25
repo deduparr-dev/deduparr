@@ -282,7 +282,7 @@ test.describe("settings disconnecting", () => {
       request,
     }) => {
       const gone: string[] = [];
-      const kept = ["plex_auth_token", "plex_server_name"];
+      const kept = ["plex_auth_token", "plex_server_name", "plex_server_url"];
       for (const [tab, keys] of Object.entries(CONNECTIONS)) {
         (tabs.includes(tab) ? gone : kept).push(...keys);
       }

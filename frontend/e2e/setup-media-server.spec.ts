@@ -8,10 +8,12 @@ import {
   RADARR_URL,
 } from "../playwright.config";
 import {
+  getConfig,
   gotoApp,
   markJellyfinUnconfigured,
   markUnconfigured,
   seedJellyfinMedia,
+  setConfig,
   setJellyfinMode,
 } from "./helpers";
 
@@ -391,6 +393,20 @@ test.describe("setup wizard Plex steps", () => {
 
     await expect(page.getByText("Plex Movies")).toBeVisible();
     await expect(page.getByText(JELLYFIN_LIBRARY)).toBeVisible();
+  });
+
+  test("setting Plex up again forgets the URL of the server before", async ({ page, request }) => {
+    await setConfig(request, "plex_server_url", "http://plex-before:32400");
+    await page.locator("#choose-plex").check();
+    await page.getByTestId("server-choice-continue").click();
+    await page.getByLabel(/Plex Movies/).check();
+    await page.getByRole("button", { name: /Next: Services/ }).click();
+    await page.getByRole("button", { name: "Complete Setup" }).click();
+    await expect(page.getByRole("heading", { name: /dashboard/i })).toHaveCount(1);
+
+    const config = await getConfig(request);
+    expect(config.plex_server_name).toBe("Home");
+    expect(config).not.toHaveProperty("plex_server_url");
   });
 
   test("the Plex step's test signs in with the token and server", async ({ page }) => {

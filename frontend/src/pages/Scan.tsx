@@ -15,7 +15,7 @@ import {
   RotateCcw,
   FlaskConical,
 } from "lucide-react";
-import { cn } from "@/lib/utils";
+import { cn, formatBytes } from "@/lib/utils";
 import { useInfiniteQuery, useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import {
   MEDIA_SERVER_NAMES,
@@ -30,7 +30,7 @@ import {
   type LibrarySelection,
   type MediaLibrary,
 } from "@/services/api";
-import { toast } from "@/components/ui/use-toast";
+import { toast } from "@/hooks/use-toast";
 import { PagePlaceholder } from "@/components/DefaultPageLayout";
 
 const SHOWN_ERRORS = 3;
@@ -60,6 +60,14 @@ function showDeletionResult(result: DeleteResponse | DeleteAllResponse) {
   });
 }
 
+function showDeletionError(error: Error) {
+  toast({
+    title: "Deletion Failed",
+    description: <div>{error.message}</div>,
+    variant: "destructive",
+  });
+}
+
 function namesIn(value?: string): string[] {
   return (value ?? "")
     .split(",")
@@ -73,14 +81,6 @@ function storedSelection(config?: AppConfig): LibrarySelection {
     plex: namesIn(config?.plex_libraries),
     jellyfin: namesIn(config?.jellyfin_libraries),
   };
-}
-
-function formatBytes(bytes: number): string {
-  if (bytes === 0) return "0 Bytes";
-  const k = 1024;
-  const sizes = ["Bytes", "KB", "MB", "GB", "TB"];
-  const i = Math.floor(Math.log(bytes) / Math.log(k));
-  return Math.round((bytes / Math.pow(k, i)) * 100) / 100 + " " + sizes[i];
 }
 
 function DeleteConfirmPanel({
@@ -487,13 +487,7 @@ export default function Scan() {
       showDeletionResult(data);
       if (!data.dry_run) refreshDuplicateQueries();
     },
-    onError: (error: Error) => {
-      toast({
-        title: "Deletion Failed",
-        description: <div>{error.message}</div>,
-        variant: "destructive",
-      });
-    },
+    onError: showDeletionError,
   });
 
   // Delete every pending set in one pass
@@ -504,13 +498,7 @@ export default function Scan() {
       setShowDeleteAllConfirm(false);
       if (!data.dry_run) refreshDuplicateQueries();
     },
-    onError: (error: Error) => {
-      toast({
-        title: "Deletion Failed",
-        description: <div>{error.message}</div>,
-        variant: "destructive",
-      });
-    },
+    onError: showDeletionError,
   });
 
   // Toggle file keep flag mutation

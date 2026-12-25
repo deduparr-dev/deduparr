@@ -27,7 +27,7 @@ import {
   type ServiceConfig,
   type ServiceTestResponse,
 } from "@/services/api";
-import { toast } from "@/components/ui/use-toast";
+import { toast } from "@/hooks/use-toast";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 
 const tabs = [

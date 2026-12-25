@@ -4,11 +4,13 @@ import asyncio
 import os
 from unittest.mock import DEFAULT, AsyncMock, patch
 
+import httpx
 import pytest
-from sqlalchemy import select
+from sqlalchemy import event, func, select
+from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
-from app.models import DuplicateFile, DuplicateSet
+from app.models import Config, DuplicateFile, DuplicateSet
 from app.models.duplicate import DuplicateStatus, MediaType
 from app.services.media_server import (
     DuplicateGroup,
@@ -16,8 +18,11 @@ from app.services.media_server import (
     MediaServerType,
     save_selected_libraries,
 )
+from app.services.deletion import pipeline
+from app.services.scan import runner
 from app.services.scan.runner import ALREADY_RUNNING, run_scan
 from app.services.scan.scoring_engine import MediaMetadata
+from tests.conftest import WatchedLock, encrypt_test_password
 
 
 def _server(server_type, libraries, movie_groups=(), episode_groups=()):
@@ -633,3 +638,103 @@ async def test_a_file_with_two_episodes_is_kept_for_either(
             assert found["plex", "2"] & {"double", "worse"} == set(kept) - {"E01"}
         assert (found["plex", "3"], found["jellyfin", "3"]) == ({"a"}, {"b"})
         assert found["plex", "4"] == {"E01"}
+
+
+@pytest.mark.asyncio
+async def test_run_scan_asks_nobody_while_a_write_is_open(test_db):
+    """
+    SQLite has one writer at a time, and a scan can take minutes: a deletion, or a
+    save in Settings, failed meanwhile with "database is locked".
+    """
+    pooled = await (await test_db.connection()).get_raw_connection()
+    sqlite = pooled.driver_connection
+    write_open = []
+
+    def asked(*args, **kwargs):
+        write_open.append(sqlite.in_transaction)
+        return DEFAULT
+
+    async def radarr(**request):
+        asked()
+        movie = {"id": 1, "path": "/m", "qualityProfileId": 1}
+        return httpx.Response(200, json=[movie] if request["url"] == "/movie" else {})
+
+    test_db.add_all(
+        [
+            Config(key="prefer_arr_quality_profile", value="true"),
+            Config(key="radarr_url", value="http://radarr:7878"),
+            Config(key="radarr_api_key", value=encrypt_test_password("key")),
+        ]
+    )
+    await test_db.commit()
+    servers = [
+        _server(
+            server_type,
+            # Two libraries over the same folder list the same items
+            [
+                {"key": title, "title": title, "type": "movie", "count": 1}
+                for title in ("Movies", "4K")
+            ],
+            movie_groups=[_group("one"), _group("two"), _group("three")],
+        )
+        for server_type in MediaServerType
+    ]
+    for server in servers:
+        server.get_libraries.side_effect = asked
+        server.find_duplicate_movies.side_effect = asked
+
+    with patch("httpx.AsyncClient.request", side_effect=radarr) as request:
+        stored = await _scan(test_db, servers, ["Movies", "4K"])
+        # Stored for good, all at once
+        await test_db.rollback()
+        rows = await test_db.execute(select(func.count(DuplicateSet.id)))
+        assert rows.scalar() == stored.sets_created == 6
+        for server in servers:
+            groups = server.find_duplicate_movies.return_value
+            groups[1].files[0].file_path += ".new"
+            groups[2].files.pop()
+            groups.pop(0)
+        ranked = request.await_count
+        changed = await _scan(test_db, servers, ["Movies", "4K"])
+
+    assert (changed.sets_updated, changed.sets_removed) == (2, 4)
+    assert request.await_count > ranked > 0
+    assert not any(write_open)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", ["deletion_lock", "keep_lock"])
+async def test_run_scan_waits_for_a_deletion_or_a_change_of_what_to_keep(
+    test_db: AsyncSession, monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    """
+    It would store what it read before, and a deleted duplicate came back as a new
+    one. While it waits, the other has to be able to write.
+    """
+    lock = WatchedLock()
+    assert getattr(runner, name) is getattr(pipeline, name)
+    monkeypatch.setattr(runner, name, lock)
+    pooled = await (await test_db.connection()).get_raw_connection()
+    sqlite = pooled.driver_connection
+    libraries = [{"key": "1", "title": "Movies", "type": "movie", "count": 1}]
+    servers = [
+        _server(server_type, libraries, movie_groups=[_group("one")])
+        for server_type in MediaServerType
+    ]
+    held: list[bool] = []
+
+    async with lock:
+        scan = asyncio.create_task(_scan(test_db, servers, ["Movies"]))
+        waited_for = asyncio.create_task(lock.waited_for.wait())
+        await asyncio.wait({scan, waited_for}, return_when=asyncio.FIRST_COMPLETED)
+        assert waited_for.done()
+        assert runner.scan_lock.locked() and runner.deletion_lock.locked()
+        servers[0].get_libraries.assert_not_awaited()
+        assert not sqlite.in_transaction
+        event.listen(
+            test_db.sync_session, "after_commit", lambda _: held.append(lock.locked())
+        )
+
+    assert (await scan).sets_created == 2
+    # Until all is stored
+    assert held == [name == "deletion_lock"]

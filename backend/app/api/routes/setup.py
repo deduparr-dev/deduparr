@@ -4,6 +4,7 @@ Setup wizard API endpoints
 
 import asyncio
 import logging
+from contextlib import asynccontextmanager, nullcontext
 from typing import Dict, List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -11,6 +12,8 @@ from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_db
+from app.api.routes.scan import before_any_deletion
+from app.services.media_server import MediaServerType, configured_types
 from app.services.setup_service import SetupService
 from app.services.media_server.plex_service import PlexAuthService
 
@@ -196,10 +199,12 @@ async def get_plex_servers(
         raise HTTPException(status_code=500, detail=str(e))
 
 
-@router.post("/plex/logout")
+@router.post("/plex/logout", dependencies=[Depends(before_any_deletion)])
 async def logout_plex(db: AsyncSession = Depends(get_db)):
     """
     Log out of Plex, leaving every other setting as it is
+
+    Refused with a 409 while a deletion or a scan runs: it drops Plex's pending sets.
 
     Returns:
         Success message
@@ -463,13 +468,20 @@ async def save_configuration(
     Returns:
         Success message
     """
-    try:
-        setup_service = SetupService(db)
-        await setup_service.save_configuration(request.config)
-        return {"status": "success", "message": "Configuration saved"}
-    except Exception as e:
-        logger.error(f"Failed to save configuration: {str(e)}", exc_info=True)
-        raise HTTPException(status_code=500, detail=str(e))
+    # Emptying Jellyfin's address drops its pending sets
+    disconnects = request.config.get("jellyfin_url") == "" and (
+        MediaServerType.JELLYFIN in await configured_types(db)
+    )
+    async with (
+        asynccontextmanager(before_any_deletion)() if disconnects else nullcontext()
+    ):
+        try:
+            setup_service = SetupService(db)
+            await setup_service.save_configuration(request.config)
+            return {"status": "success", "message": "Configuration saved"}
+        except Exception as e:
+            logger.error(f"Failed to save configuration: {str(e)}", exc_info=True)
+            raise HTTPException(status_code=500, detail=str(e))
 
 
 @router.post("/complete")

@@ -86,6 +86,8 @@ async def save_selected_libraries(
             config.value = value
         else:
             db.add(Config(key=key, value=value))
+    # At once: a scan that follows can have to wait for a deletion, which has to write
+    await db.commit()
 
 
 async def configured_types(db: AsyncSession) -> List[MediaServerType]:

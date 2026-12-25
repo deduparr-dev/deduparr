@@ -3,11 +3,14 @@ Tests for scan API routes
 """
 
 import asyncio
+from contextlib import nullcontext
+from datetime import datetime, timezone
+from pathlib import Path
+from unittest.mock import AsyncMock, patch
 
 import pytest
-from datetime import datetime, timezone
-from unittest.mock import AsyncMock, patch
-from sqlalchemy import func, select
+from httpx import AsyncClient
+from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -20,20 +23,23 @@ from app.api.routes.scan import (
     get_configured_media_servers,
 )
 from app.services.deletion import scheduled
-from app.services.deletion.pipeline import deletion_lock
+from app.services.deletion.pipeline import deletion_lock, keep_lock
 from app.services.media_server import (
     DuplicateGroup,
     MediaServerType,
     selected_libraries,
 )
 from app.services.scan.runner import (
+    ALREADY_RUNNING,
     ScanTotals,
     _process_duplicate_groups,
     get_custom_scoring_rules,
+    scan_lock,
 )
 from app.services.scan.scoring_engine import MediaMetadata, ScoringEngine
 from app.models import Config, ScoringRule, DuplicateSet, DuplicateFile
 from app.models.duplicate import DuplicateStatus, MediaType
+from tests.conftest import WatchedLock
 
 
 @pytest.mark.asyncio
@@ -515,6 +521,28 @@ async def test_start_scan_keeps_the_libraries_it_was_given(client, test_db):
 
 
 @pytest.mark.asyncio
+async def test_a_refused_scan_leaves_the_libraries_of_the_one_that_runs(
+    client: AsyncClient, test_db: AsyncSession
+) -> None:
+    """One that waits for a deletion has not read which to scan yet"""
+    test_db.add_all(
+        [
+            Config(key="plex_auth_token", value="token"),
+            Config(key="plex_libraries", value="Movies"),
+        ]
+    )
+    await test_db.commit()
+
+    async with scan_lock:
+        response = await client.post(
+            "/api/scan/start", json={"libraries": {"plex": ["Kids"]}}
+        )
+
+    assert response.json()["skipped"] == [ALREADY_RUNNING]
+    assert await selected_libraries(test_db, MediaServerType.PLEX) == ["Movies"]
+
+
+@pytest.mark.asyncio
 async def test_scoring_picks_the_best_of_several_versions(test_db):
     """Across resolution, codec and bitrate the best file is the one kept."""
     groups = [
@@ -805,6 +833,97 @@ async def test_a_deletion_waits_for_a_change_of_what_to_keep(
 
     assert response.status_code == 200
     assert [path.exists() for path in paths] == [True, True, False]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "scanning, reason", [(True, ALREADY_RUNNING), (False, DELETION_RUNNING)]
+)
+@pytest.mark.parametrize(
+    "method, url, body",
+    [
+        ("POST", "/scan/duplicates/{set_id}/delete", {"dry_run": False}),
+        ("POST", "/scan/duplicates/delete-all", {"dry_run": False}),
+        ("PATCH", "/scan/duplicates/{set_id}/files/{file_id}", {"keep": True}),
+        ("POST", "/setup/plex/logout", {}),
+        ("POST", "/setup/save", {"config": {"jellyfin_url": ""}}),
+    ],
+)
+async def test_the_sets_are_not_changed_while_a_scan_or_a_deletion_runs(
+    client: AsyncClient,
+    test_db: AsyncSession,
+    create_duplicate_set,
+    create_duplicate_file,
+    tmp_path: Path,
+    scanning: bool,
+    reason: str,
+    method: str,
+    url: str,
+    body: dict[str, object],
+) -> None:
+    """
+    A scan stores what it read before: a deleted duplicate came back as a new one,
+    and a mark could go to another file than the user saw. A deletion lost its
+    record when its server was disconnected.
+    """
+    dup_set = await create_duplicate_set(title="Busy", media_server="jellyfin")
+    keep, drop = tmp_path / "keep.mkv", tmp_path / "drop.mkv"
+    for path in (keep, drop):
+        path.write_bytes(b"x")
+        file = await create_duplicate_file(
+            dup_set.id, file_path=str(path), file_size=1, keep=path == keep
+        )
+    keys = ("plex_auth_token", "jellyfin_url", "jellyfin_api_key")
+    test_db.add_all([Config(key=key, value="stored") for key in keys])
+    await test_db.commit()
+
+    # A scan holds the deletion lock too. The answer waits for no other request
+    async with keep_lock, deletion_lock, scan_lock if scanning else nullcontext():
+        request = client.request(
+            method, "/api" + url.format(set_id=dup_set.id, file_id=file.id), json=body
+        )
+        response = await asyncio.wait_for(request, timeout=5)
+
+    assert response.status_code == 409
+    assert response.json()["detail"] == reason
+    assert drop.exists()
+    await test_db.refresh(file)
+    assert not file.keep
+    stored = await test_db.execute(select(func.count(Config.key)))
+    assert stored.scalar() == len(keys)
+
+    if url == "/setup/save":
+        # Any other setting is saved, and an address that is not stored disconnects
+        # nothing
+        other = {"config": {"radarr_url": "http://radarr"}}
+        async with deletion_lock, scan_lock:
+            saved = await client.post("/api/setup/save", json=other)
+            await test_db.execute(delete(Config).where(Config.key == "jellyfin_url"))
+            await test_db.commit()
+            response = await client.request(method, f"/api{url}", json=body)
+        assert (saved.status_code, response.status_code) == (200, 200)
+        address = select(Config.value).where(Config.key == "radarr_url")
+        assert (await test_db.execute(address)).scalar() == "http://radarr"
+
+
+@pytest.mark.asyncio
+async def test_a_change_of_what_to_keep_that_waited_can_still_be_refused(
+    client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A scan can have started meanwhile"""
+    lock = WatchedLock()
+    monkeypatch.setattr(scan, "keep_lock", lock)
+
+    async with lock:
+        change = asyncio.create_task(
+            client.patch("/api/scan/duplicates/1/files/1", json={"keep": True})
+        )
+        await asyncio.wait_for(lock.waited_for.wait(), timeout=5)
+        await scan_lock.acquire()
+    response = await change
+    scan_lock.release()
+
+    assert response.status_code == 409
 
 
 @pytest.mark.asyncio

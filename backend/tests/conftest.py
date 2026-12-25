@@ -2,6 +2,7 @@
 Pytest configuration and shared fixtures
 """
 
+import asyncio
 import os
 import secrets
 import tempfile
@@ -80,6 +81,20 @@ async def client(test_db):
         transport=ASGITransport(app=app), base_url="http://test"
     ) as ac:
         yield ac
+
+
+class WatchedLock(asyncio.Lock):
+    """A lock that says when somebody has to wait for it. Once waited for, a lock
+    stays bound to its event loop, and each test has its own."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.waited_for = asyncio.Event()
+
+    async def acquire(self) -> bool:
+        if self.locked():
+            self.waited_for.set()
+        return await super().acquire()
 
 
 @pytest.fixture

@@ -36,6 +36,7 @@ logger = logging.getLogger(__name__)
 # One deletion at a time, whether a set's own, Delete All or the scheduled one.
 # Two running together both work through the same set: each deletes its files
 # and records them, so the history and the Dashboard count every file twice.
+# A scan holds it too, as it stores what it read minutes before.
 deletion_lock = asyncio.Lock()
 # Held while a user changes what to keep, and while a deletion reads it. A change
 # is stored before a deletion reads it, or refused as one is running.
@@ -446,7 +447,9 @@ class DeletionPipeline:
                 deleted_at=datetime.now(timezone.utc),
             )
             self.db.add(history)
-            await self.db.flush()
+            # Radarr or Sonarr can take its time to delete the file, and SQLite
+            # lets nobody else write while a write is open
+            await self.db.commit()
 
         try:
             await self._execute_deletion_stages(duplicate_file, history)

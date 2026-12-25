@@ -320,7 +320,7 @@ dashboard counts deletions the same way (`DeletionHistory.is_complete`).
 
 **Direct httpx implementation** (migrated from PyArr):
 - **RadarrClient** (`app.services.arr.client.RadarrClient`): Radarr API v3 client
-- **SonarrClient** (`app.services.arr.client.SonarrClient`): Sonarr API v3/v5 client
+- **SonarrClient** (`app.services.arr.client.SonarrClient`): Sonarr API v3 client
 - Both use `httpx.AsyncClient` for async HTTP requests
 - With path mappings set (`app.services.arr.path_mapping.PathMapper`), the
   client translates every path it exchanges with the *arr, so the code above it

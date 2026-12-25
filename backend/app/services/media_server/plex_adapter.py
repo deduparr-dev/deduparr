@@ -12,7 +12,7 @@ event loop.
 
 import asyncio
 import logging
-from typing import List, Optional, Sequence
+from typing import Dict, List, Optional, Sequence, Set
 
 from plexapi.library import LibrarySection
 from sqlalchemy import select
@@ -26,6 +26,7 @@ from app.services.media_server.base import (
     LibraryInfo,
     MediaServerError,
     MediaServerType,
+    add_shared_files,
 )
 from app.services.media_server.file_probe import (
     SERVER_SAMPLE_PATTERNS,
@@ -46,6 +47,7 @@ class PlexAdapter:
     def __init__(self, db: AsyncSession):
         self._db = db
         self._service: Optional[PlexService] = None
+        self.shared_files: Dict[str, List[Set[str]]] = {}
 
     async def _plex(self) -> PlexService:
         """
@@ -143,20 +145,23 @@ class PlexAdapter:
     def _duplicate_episodes(self, library: LibrarySection) -> List[DuplicateGroup]:
         """Episodes stored as more than one file."""
         groups = []
+        # Plex lists a file with two episodes under both of them
+        episodes: Dict[str, Set[int]] = {}
 
         for episode in library.search(libtype="episode"):
-            if len(self._playable_media(episode)) < 2:
-                continue
-
-            title = self._episode_title(episode)
-            files = self._collect_files([episode], title)
-            if files:
-                groups.append(
-                    DuplicateGroup(
-                        item_id=str(episode.ratingKey), title=title, files=files
+            if len(self._playable_media(episode)) > 1:
+                title = self._episode_title(episode)
+                files = self._collect_files([episode], title)
+                if files:
+                    groups.append(
+                        DuplicateGroup(
+                            item_id=str(episode.ratingKey), title=title, files=files
+                        )
                     )
-                )
+            for media in self._playable_media(episode):
+                episodes.setdefault(media.parts[0].file, set()).add(episode.ratingKey)
 
+        add_shared_files(self.shared_files, episodes)
         logger.info(
             f"Plex library '{library.title}': {len(groups)} episode(s) with duplicates"
         )

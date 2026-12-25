@@ -100,6 +100,9 @@ these and drops the file about a minute later.
 
 A duplicate on Jellyfin is an item with more than one `MediaSource`. Jellyfin
 reports no resolution label, so the scoring engine derives it from the height.
+Plex lists a file with two episodes under both. Jellyfin lists it as a version of
+the first one only, and that version's own item says where it ends
+(`IndexNumberEnd`).
 
 `e2e/fake-jellyfin/` is a stand-in server so the suite can drive the adapter
 without a Jellyfin install; demo.jellyfin.org is a real one to check against.
@@ -279,6 +282,11 @@ toggle reaches the same file in the other server's pending set, and a file both 
 counts once. A file the other set already deleted is not an error, and a
 hardlink frees nothing while another link stays, so a set reports what it really
 reclaimed.
+
+Each episode has a set of its own, but a file with several goes for all of them
+at once. So the scan ends by marking it Keep in every pending set when one of them
+keeps it, or when one of its episodes has no other copy on disk that stays. Two
+servers can list it by other paths, so it goes by where links lead.
 
 A file is only ever identified by more than its name, since other titles share
 names like `S01E01.mkv`: on disk only by the media server's path, as a scan

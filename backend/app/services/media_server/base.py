@@ -5,9 +5,10 @@ Everything above this layer - scanning, scoring, deletion - works in these
 terms and never touches a server SDK.
 """
 
+from collections import defaultdict
 from dataclasses import dataclass
 from enum import Enum
-from typing import List, Optional, Protocol, TypedDict
+from typing import Dict, Hashable, List, Optional, Protocol, Set, TypedDict
 
 from app.services.scan.scoring_engine import MediaMetadata
 
@@ -55,6 +56,26 @@ class DuplicateGroup:
     files: List[MediaMetadata]
 
 
+def add_shared_files(
+    shared_files: Dict[str, List[Set[str]]], episodes: Dict[str, Set[Hashable]]
+) -> None:
+    """
+    Add a library's files with several episodes, with the other files of each.
+
+    A group holds the copies of one episode, but deleting such a file deletes
+    its other episodes too. ``episodes`` has those of every file in the library.
+    """
+    copies: Dict[Hashable, Set[str]] = defaultdict(set)
+    for path, held in episodes.items():
+        for episode in held:
+            copies[episode].add(path)
+
+    for path, held in episodes.items():
+        if len(held) > 1:
+            others = [copies[episode] - {path} for episode in held]
+            shared_files.setdefault(path, []).extend(others)
+
+
 class MediaServer(Protocol):
     """
     What Deduparr asks of a media server.
@@ -65,6 +86,8 @@ class MediaServer(Protocol):
     """
 
     type: MediaServerType
+    # What add_shared_files() found in the libraries read so far
+    shared_files: Dict[str, List[Set[str]]]
 
     async def test_connection(self) -> ConnectionInfo:
         """Confirm the server is reachable and the credentials work."""

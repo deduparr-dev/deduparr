@@ -176,6 +176,125 @@ async def test_plex_adapter_titles_episodes_with_season_and_number(test_db, tmp_
     assert groups[0].title == "Example Show - S01E02 - Pilot"
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "second, copies", [(None, set()), ("E02", {"E02"}), ("E02-sample", set())]
+)
+async def test_plex_adapter_finds_the_other_episodes_of_a_file(test_db, second, copies):
+    """Plex lists a file with two episodes under both, once it has read the disk."""
+
+    def episode(number, *names):
+        media = [_plex_media(name, 1, "720p") for name in names]
+        item = MagicMock(ratingKey=number, seasonNumber=1, episodeNumber=number)
+        item.media = media[:2]
+        item.reload.side_effect = lambda **_: setattr(item, "media", media)
+        return item
+
+    library = MagicMock()
+    library.search.return_value = [
+        episode(1, "E01", "E01 480p", "E01-E02"),
+        episode(2, "E01-E02", *([second] if second else [])),
+    ]
+    adapter = PlexAdapter(test_db)
+    adapter._library = AsyncMock(return_value=library)
+
+    await adapter.find_duplicate_episodes("Shows")
+
+    assert list(adapter.shared_files) == ["E01-E02"]
+    found = adapter.shared_files["E01-E02"]
+    assert copies in found and {"E01", "E01 480p"} in found and len(found) == 2
+
+    # What another library says of the same file comes on top
+    library.search.return_value = [episode(3, "E01-E02"), episode(4, "E01-E02")]
+    await adapter.find_duplicate_episodes("More shows")
+    assert found[2:] == [set(), set()]
+
+
+def _jellyfin_library(test_db, items, versions):
+    """An adapter for a library of these items, and of these versions of them"""
+    adapter = JellyfinAdapter(test_db)
+    adapter._libraries = [{"Name": "Library", "ItemId": "lib"}]
+    adapter._api = MagicMock()
+
+    def page(include_item_types, **_):
+        found = [item for item in items if item["Type"] == include_item_types]
+        return {"Items": found, "TotalRecordCount": len(found)}
+
+    adapter._api.get_user_items.side_effect = page
+    adapter._api.get_item.side_effect = versions.__getitem__
+    return adapter
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "second, copies", [(None, set()), ("E02", {"E02"}), ("E02-sample", set())]
+)
+async def test_jellyfin_adapter_finds_the_other_episodes_of_a_file(
+    test_db, second, copies
+):
+    """
+    Jellyfin lists a file with several episodes as a version of the first one only,
+    and says on that version's own item where it ends.
+    """
+
+    def item(item_id, number, *paths, series="show", season=1, **more):
+        return {
+            "Id": item_id,
+            "Type": "Episode",
+            "SeriesId": series,
+            "ParentIndexNumber": season,
+            "IndexNumber": number,
+            "MediaSources": [
+                {"Id": path if i else item_id, "Path": path, "Protocol": "File"}
+                for i, path in enumerate(paths)
+            ],
+            **more,
+        }
+
+    items = [
+        item("one", 1, "E01", "E01-E03"),
+        item("three", 3, "E03"),
+        item("special", None, "Special"),
+        {"Id": "missing", "Type": "Episode", "IndexNumber": 2},
+        item("other show", 2, "Other E02", series="other"),
+        item("other season", 2, "S02E02", season=2),
+        # Not a duplicate, and what it says counts for the other server's sets
+        item("alone", 7, "E07-E08", IndexNumberEnd=8),
+    ]
+    items += [item("two", 2, second)] if second else []
+    version = item("E01-E03", 1, "E01-E03", IndexNumberEnd=3)
+    adapter = _jellyfin_library(test_db, items, {"one": items[0], "E01-E03": version})
+
+    await adapter.find_duplicate_episodes("Library")
+
+    assert adapter.shared_files.pop("E07-E08") == [set(), set()]
+    assert list(adapter.shared_files) == ["E01-E03"]
+    found = adapter.shared_files["E01-E03"]
+    assert copies in found and {"E01"} in found and {"E03"} in found and len(found) == 3
+
+
+@pytest.mark.asyncio
+async def test_jellyfin_adapter_asks_only_for_the_other_versions_of_episodes(test_db):
+    """Each one is a request more, and a movie has no episodes."""
+    items = [
+        {
+            "Id": kind,
+            "Type": kind,
+            "MediaSources": [
+                {"Id": name, "Path": name, "Protocol": "File"}
+                for name in (kind, f"{kind} 720p")
+            ],
+        }
+        for kind in ("Episode", "Movie")
+    ]
+    adapter = _jellyfin_library(test_db, items, {"Episode 720p": items[0]})
+
+    assert len(await adapter.find_duplicate_movies("Library")) == 1
+    assert len(await adapter.find_duplicate_episodes("Library")) == 1
+
+    adapter._api.get_item.assert_called_once_with("Episode 720p")
+
+
 # Shaped after a live Jellyfin 12.4.0 response
 JELLYFIN_MOVIE = {
     "Id": "edb393",

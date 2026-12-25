@@ -42,7 +42,6 @@ function movieDir(title) {
 
 function mediaSource(filePath, { size, bitrate, codec, width, height }) {
   return {
-    Id: Buffer.from(filePath).toString("hex").slice(0, 32),
     Path: filePath,
     Protocol: "File",
     Size: size,
@@ -151,6 +150,15 @@ function defaultItems() {
 }
 
 items = defaultItems();
+
+/** Every version is an item of its own, and the first one is the item itself. */
+function withVersionIds(item) {
+  const MediaSources = item.MediaSources.map((source, i) => ({
+    ...source,
+    Id: i === 0 ? item.Id : itemId(source.Path),
+  }));
+  return { ...item, MediaSources };
+}
 
 function isAdmin(req) {
   const header = req.headers.authorization ?? "";
@@ -292,10 +300,22 @@ const server = http.createServer((req, res) => {
         types.includes(item.Type) && (!parentId || libraryOf(item) === parentId)
     );
     return json(res, 200, {
-      Items: matching.slice(startIndex, startIndex + limit),
+      Items: matching.slice(startIndex, startIndex + limit).map(withVersionIds),
       TotalRecordCount: matching.length,
       StartIndex: startIndex,
     });
+  }
+
+  // The item of one version, which alone says which episodes its file holds
+  const versionId = route.split(`/users/${USER_ID}/items/`)[1];
+  if (versionId) {
+    for (const item of items.map(withVersionIds)) {
+      const source = item.MediaSources.find(({ Id }) => Id === versionId);
+      const others = item.MediaSources.filter((other) => other !== source);
+      const version = { Id: versionId, Path: source?.Path, MediaSources: [source, ...others] };
+      if (source) return json(res, 200, { ...item, ...version });
+    }
+    return json(res, 404, { Message: "Item not found" });
   }
 
   if (/^\/items\/[^/]+\/refresh$/.test(route) && req.method === "POST") {

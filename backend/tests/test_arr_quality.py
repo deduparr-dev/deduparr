@@ -284,6 +284,15 @@ def radarr_client_mock() -> AsyncMock:
 @pytest.mark.asyncio
 async def test_evaluate_radarr_tracked_and_untracked_files(test_db):
     client = radarr_client_mock()
+    # The name matches no title Radarr tracks, so it gives no score for the format
+    parser = RadarrClient(base_url="http://radarr", api_key="key")
+    answer = {
+        "parsedMovieInfo": resource("", 30, "Remux-1080p"),
+        "customFormats": [{"id": 1, "name": "HDR"}],
+        "customFormatScore": 0,
+    }
+    parser._request = AsyncMock(return_value=answer)
+    client.parse_file.side_effect = parser.parse_file
     ranker = ArrQualityRanker(test_db)
     tracked = "/movies/Film (2020)/Film.WEBDL-1080p.mkv"
     untracked = "/downloads/Film.2020.Remux-1080p.mkv"
@@ -392,8 +401,12 @@ async def test_evaluate_unavailable_when_media_not_matched(test_db):
 async def test_the_chosen_profile_ranks_only_untracked_titles(
     test_db, media_type, client_class, items, parsed_info, key
 ):
-    """/parse scores a name by the profile of the item it matches, or gives 0"""
-    tracked_profile = {**PROFILE, "items": PROFILE["items"][::-1], "name": "Any"}
+    """/parse gives a custom format score of 0 to a name that matches no item"""
+    tracked_profile = {
+        "name": "Any",
+        "items": PROFILE["items"][::-1],
+        "formatItems": [{"format": 1, "name": "HDR", "score": 300}],
+    }
     answers = {
         f"/api/v3/{items}": [
             {"id": 42, "path": "/library/Tracked", "qualityProfileId": 4}
@@ -447,7 +460,7 @@ async def test_the_chosen_profile_ranks_only_untracked_titles(
     test_db.add(config)
     await test_db.commit()
     ranks = await evaluate("Untracked", "Tracked", "Also Untracked")
-    assert ranks == ([(0, 500), (3, 0), (0, 500)], 1)
+    assert ranks == ([(0, 500), (3, 300), (0, 500)], 1)
 
     config.value = "Renamed"
     await test_db.commit()
@@ -536,7 +549,7 @@ async def test_parse_file_reads_the_quality_from_the_file_name(
 
     assert requests[0].url.params["title"] == "Film.1080p.BluRay.mkv"
     assert parsed["quality"] == quality
-    assert parsed["customFormatScore"] == 500
+    assert "customFormatScore" not in parsed
 
 
 @pytest.mark.asyncio

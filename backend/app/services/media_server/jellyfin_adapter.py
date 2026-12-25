@@ -291,7 +291,8 @@ class JellyfinAdapter(BaseExternalService):
         The episodes in each file of an item.
 
         Jellyfin lists a file with two episodes as a version of the first one
-        only. The version's own item says which one it ends with.
+        only. The version's own item says which one it ends with. A file that is
+        gone is left out: Jellyfin can still list it when its item is gone too.
         """
         api = await self._connect()
         ids = {
@@ -299,7 +300,7 @@ class JellyfinAdapter(BaseExternalService):
             for source in item.get("MediaSources") or []
         }
         episodes: Dict[str, Set[Hashable]] = {}
-        for path in (file.file_path for file in files):
+        for path in (file.file_path for file in files if file.inode is not None):
             version = item
             if ids[path] != item.get("Id"):
                 version = await asyncio.to_thread(api.get_item, ids[path])

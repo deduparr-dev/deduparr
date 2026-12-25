@@ -2,6 +2,7 @@
 
 import os
 import threading
+from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -213,7 +214,13 @@ async def test_plex_adapter_finds_the_other_episodes_of_a_file(test_db, second, 
 
 
 def _jellyfin_library(test_db, items, versions):
-    """An adapter for a library of these items, and of these versions of them"""
+    """
+    An adapter for a library of these items, and of these versions of them, with
+    their files in the working directory
+    """
+    for item in items:
+        for source in item.get("MediaSources", []):
+            Path(source["Path"]).touch()
     adapter = JellyfinAdapter(test_db)
     adapter._libraries = [{"Name": "Library", "ItemId": "lib"}]
     adapter._api = MagicMock()
@@ -232,7 +239,7 @@ def _jellyfin_library(test_db, items, versions):
     "second, copies", [(None, set()), ("E02", {"E02"}), ("E02-sample", set())]
 )
 async def test_jellyfin_adapter_finds_the_other_episodes_of_a_file(
-    test_db, second, copies
+    test_db, tmp_path, monkeypatch, second, copies
 ):
     """
     Jellyfin lists a file with several episodes as a version of the first one only,
@@ -265,6 +272,7 @@ async def test_jellyfin_adapter_finds_the_other_episodes_of_a_file(
     ]
     items += [item("two", 2, second)] if second else []
     version = item("E01-E03", 1, "E01-E03", IndexNumberEnd=3)
+    monkeypatch.chdir(tmp_path)
     adapter = _jellyfin_library(test_db, items, {"one": items[0], "E01-E03": version})
 
     await adapter.find_duplicate_episodes("Library")
@@ -276,20 +284,27 @@ async def test_jellyfin_adapter_finds_the_other_episodes_of_a_file(
 
 
 @pytest.mark.asyncio
-async def test_jellyfin_adapter_asks_only_for_the_other_versions_of_episodes(test_db):
-    """Each one is a request more, and a movie has no episodes."""
+async def test_jellyfin_adapter_asks_only_for_the_other_versions_of_episodes(
+    test_db, tmp_path, monkeypatch
+):
+    """
+    Each one is a request more, and a movie has no episodes. Right after a deletion
+    Jellyfin still lists the file, and answers 404 for its item.
+    """
     items = [
         {
             "Id": kind,
             "Type": kind,
             "MediaSources": [
                 {"Id": name, "Path": name, "Protocol": "File"}
-                for name in (kind, f"{kind} 720p")
+                for name in (kind, f"{kind} 720p", f"{kind} deleted")
             ],
         }
         for kind in ("Episode", "Movie")
     ]
+    monkeypatch.chdir(tmp_path)
     adapter = _jellyfin_library(test_db, items, {"Episode 720p": items[0]})
+    Path("Episode deleted").unlink()
 
     assert len(await adapter.find_duplicate_movies("Library")) == 1
     assert len(await adapter.find_duplicate_episodes("Library")) == 1

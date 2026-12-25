@@ -7,6 +7,7 @@ scan API route and the scheduler share one implementation.
 
 import asyncio
 import logging
+import os
 from dataclasses import dataclass, field
 from typing import Dict, List, Set, Tuple
 
@@ -23,6 +24,7 @@ from app.services.media_server import (
     get_media_servers,
     selected_libraries,
 )
+from app.services.media_server.file_probe import probe_file
 from app.services.scan.helpers import (
     cleanup_stale_set,
     create_duplicate_set,
@@ -97,6 +99,9 @@ async def _scan_every_server(db: AsyncSession) -> ScanTotals:
     custom_rules = await get_custom_scoring_rules(db)
     totals = ScanTotals()
     servers = await get_media_servers(db)
+    # The files with several episodes, with the other files of each of them. By
+    # resolved path, as a link and the file it leads to go together
+    shared: Dict[str, List[Set[str]]] = {}
 
     for server_type in set(MediaServerType) - {server.type for server in servers}:
         totals.sets_removed += await drop_pending_sets(db, server_type)
@@ -156,6 +161,9 @@ async def _scan_every_server(db: AsyncSession) -> ScanTotals:
             totals.libraries_scanned.append(library["title"])
             totals.duplicates_found += sum(len(group.files) for group in groups)
 
+        for path, copies in server.shared_files.items():
+            shared.setdefault(os.path.realpath(path), []).extend(copies)
+
         for media_type, groups in found.items():
             if media_type not in unread:
                 totals.sets_removed += await _cleanup_stale_duplicate_sets(
@@ -168,10 +176,61 @@ async def _scan_every_server(db: AsyncSession) -> ScanTotals:
             totals.sets_updated += updated
             totals.sets_removed += removed
 
+    await _keep_files_other_episodes_need(db, shared)
+
     # Committed here so every caller persists what it found; leaving it to them
     # meant an API scan could report sets it never saved.
     await db.commit()
     return totals
+
+
+async def _keep_files_other_episodes_need(
+    db: AsyncSession, shared: Dict[str, List[Set[str]]]
+) -> None:
+    """
+    Give a file with several episodes one decision in every pending set.
+
+    Each episode has a set of its own, on each server, but the file goes for all
+    of them at once. It is kept when one of the sets keeps it, or when one of its
+    episodes has no other copy on disk that stays.
+    """
+    if not shared:
+        return
+
+    result = await db.execute(
+        select(DuplicateSet)
+        .options(selectinload(DuplicateSet.files))
+        .where(DuplicateSet.status == DuplicateStatus.PENDING)
+    )
+    files = [
+        (pending, file, os.path.realpath(file.file_path))
+        for pending in result.scalars()
+        for file in pending.files
+    ]
+    kept = {path for _, file, path in files if file.keep and path in shared}
+    unwanted = {path for _, file, path in files if not file.keep} - kept
+
+    # The best first: it can be the copy that lets the next one go
+    files.sort(key=lambda row: (row[1].score, row[1].file_size), reverse=True)
+    for pending, file, path in files:
+        if file.keep or path not in shared:
+            continue
+        if path in kept or not all(
+            any(
+                os.path.isfile(copy)
+                and probe_file(copy).size
+                and os.path.realpath(copy) not in unwanted
+                for copy in copies
+            )
+            for copies in shared[path]
+        ):
+            logger.info(
+                f"'{pending.title}': keep {file.file_path} for another episode in it"
+            )
+            kept.add(path)
+            unwanted.discard(path)
+            file.keep = True
+            pending.space_to_reclaim -= file.file_size
 
 
 async def drop_pending_sets(db: AsyncSession, server_type: MediaServerType) -> int:

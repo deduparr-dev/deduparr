@@ -64,6 +64,7 @@ class ScoringEngine:
         "flac": 2500,
         "pcm": 2500,
         "dts": 2000,
+        "dca": 2000,  # What Plex calls DTS
         "eac3": 1250,
         "e-ac-3": 1250,
         "ac3": 1000,

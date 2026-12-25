@@ -724,6 +724,7 @@ export default function SetupWizard() {
                   <Label htmlFor="jellyfin-url">Server URL</Label>
                   <Input
                     id="jellyfin-url"
+                    type="url"
                     value={jellyfinUrl}
                     onChange={(e) => {
                       setJellyfinUrl(e.target.value);

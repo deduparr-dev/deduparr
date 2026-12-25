@@ -108,6 +108,13 @@ def describe_file(
     return file
 
 
+def has_changed(existing_set: DuplicateSet, current_files: List[MediaMetadata]) -> bool:
+    """Whether a file of a set came, went or was replaced since the last scan"""
+    current = {file.file_path: file.file_size for file in current_files}
+    stored = {(file.file_path, file.file_size) for file in existing_set.files}
+    return stored != set(current.items())
+
+
 async def verify_and_update_existing_set(
     db: AsyncSession,
     existing_set: DuplicateSet,
@@ -148,12 +155,6 @@ async def verify_and_update_existing_set(
     removed_paths = db_file_paths - current_paths
     # Find new files in Plex that aren't in DB
     new_paths = [path for path in current if path not in db_file_paths]
-    # A transcoder, say, replaces a file under its own name
-    replaced = any(
-        file.file_size != current[file.file_path].file_size
-        for file in existing_set.files
-        if file.file_path in current
-    )
 
     if len(current_paths) < 2:
         # Not enough files remaining - delete the set
@@ -163,7 +164,7 @@ async def verify_and_update_existing_set(
         await db.delete(existing_set)
         return False, len(removed_paths)
 
-    if not (removed_paths or new_paths or replaced):
+    if not has_changed(existing_set, current_files_metadata):
         return True, 0
 
     logger_inst.info(

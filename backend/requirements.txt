@@ -18,7 +18,7 @@ qbittorrent-api==2026.11.0
 httpx==0.29.0
 
 # Scheduling
-apscheduler==3.11.3
+apscheduler==3.11.4
 
 # Utilities
 python-dotenv==1.2.4
